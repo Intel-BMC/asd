@@ -113,17 +113,7 @@ STATUS i3c_initialize(I3C_Handler* state)
     if (state != NULL && i3c_enabled(state))
     {
         status = dbus_initialize(state->dbus);
-        if (status == ST_OK)
-        {
-            state->dbus->fd = sd_bus_get_fd(state->dbus->bus);
-            if (state->dbus->fd < 0)
-            {
-                ASD_log(ASD_LogLevel_Error, stream, option,
-                        "sd_bus_get_fd failed");
-                status = ST_ERR;
-            }
-        }
-        else
+        if (status != ST_OK)
         {
             ASD_log(ASD_LogLevel_Error, stream, option,
                     "Failed to init i3c dbus handler");

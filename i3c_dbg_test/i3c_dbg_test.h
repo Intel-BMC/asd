@@ -198,6 +198,7 @@ typedef struct i3c_dbg_test_args
     bool autocmd_mode;
     unsigned long long int human_readable;
     unsigned int ir_shift_size;
+    bool ir_size_user_set;
     bool loop_forever;
     int numIterations;
     bool bpk_values;
@@ -282,6 +283,7 @@ unsigned int find_pattern(const unsigned char* haystack,
                           const unsigned char* needle,
                           unsigned int needle_size);
 STATUS discovery(SPP_Handler* state, uncore_info* uncore, i3c_dbg_test_args* args);
+unsigned int lookup_ir_shift_size(unsigned int idcode);
 STATUS capabilities_ccc( SPP_Handler* state);
 STATUS start_ccc(SPP_Handler* state, uint8_t comportIndex);
 STATUS start_debugAction(SPP_Handler* state);

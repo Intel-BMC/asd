@@ -233,13 +233,13 @@ STATUS spp_receive(SPP_Handler* state, uint16_t* size, uint8_t* read_buffer)
             state->device_index);
     i3c_cmd cmd = {0};
     cmd.rx_buffer = read_buffer;
-    cmd.read_len = 255;
+    cmd.read_len = SPP_MAX_RECEIVE_BYTES;
     ssize_t ret = receive_i3c(state, &cmd);
     if( ret > 0)
     {
         *size = cmd.read_len;
-        if (*size > 255)
-            *size = 255;
+        if (*size > SPP_MAX_RECEIVE_BYTES)
+            *size = SPP_MAX_RECEIVE_BYTES;
         return ST_OK;
     }
     else
@@ -605,6 +605,61 @@ STATUS spp_bus_get_device_map(SPP_Handler* state, uint32_t * device_mask)
         }
     }
     spp_close_driver(state);
+
+    return status;
+}
+
+STATUS spp_bus_pid(SPP_Handler* state, uint64_t device_pids[MAX_SPP_BUS_DEVICES])
+{
+    STATUS status = ST_OK;
+    char sysfs_path[256];
+    char pid_str[32];
+    FILE *pidfile;
+
+    if (state == NULL || device_pids == NULL)
+        return ST_ERR;
+
+    for(int j = 0; j < MAX_SPP_BUS_DEVICES; j++)
+    {
+        device_pids[j] = 0x0;
+    }
+
+    if(!state->config->enable_spp)
+    {
+        ASD_log(ASD_LogLevel_Info, stream, option, "SPP is not enabled");
+        return ST_OK;
+    }
+
+    for(int i = 0; i < MAX_SPP_BUS_DEVICES; i++)
+    {
+        snprintf(sysfs_path, sizeof(sysfs_path), 
+                 "/sys/class/i3c-debug/i3c-debug-%d/device/pid", i);
+        
+        pidfile = fopen(sysfs_path, "r");
+        if (pidfile != NULL)
+        {
+            if (fgets(pid_str, sizeof(pid_str), pidfile) != NULL)
+            {
+                // Parse hex string to 64-bit value
+                device_pids[i] = strtoull(pid_str, NULL, 16);
+                ASD_log(ASD_LogLevel_Info, stream, option,
+                        "Device %u PID: 0x%012llx", i, device_pids[i]);
+            }
+            else
+            {
+                ASD_log(ASD_LogLevel_Error, stream, option,
+                        "Failed to read PID from sysfs for device %u", i);
+                device_pids[i] = 0x0;
+            }
+            fclose(pidfile);
+        }
+        else
+        {
+            ASD_log(ASD_LogLevel_Info, stream, option,
+                    "PID sysfs path not found for device %u", i);
+            device_pids[i] = 0x0;
+        }
+    }
 
     return status;
 }

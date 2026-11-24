@@ -88,11 +88,12 @@ STATUS spp_bus_select(SPP_Handler* state, uint8_t bus);
 STATUS spp_set_sclk(SPP_Handler* state, uint16_t sclk);
 STATUS spp_bus_device_count(SPP_Handler* state, uint8_t * count);
 STATUS spp_bus_get_device_map(SPP_Handler* state, uint32_t * device_mask);
+STATUS spp_bus_pid(SPP_Handler* state, uint64_t device_pids[MAX_SPP_BUS_DEVICES]);
 STATUS spp_device_select(SPP_Handler* state, uint8_t device);
 STATUS spp_send(SPP_Handler* state, uint16_t size, uint8_t * write_buffer);
 STATUS spp_receive_autocommand(SPP_Handler* state, uint16_t* size, uint8_t* read_buffer);
 STATUS spp_receive(SPP_Handler* state, uint16_t * size, uint8_t * read_buffer);
-STATUS spp_send_cmd(SPP_Handler* state, spp_command_t cmd, uint16_t size, 
+STATUS spp_send_cmd(SPP_Handler* state, spp_command_t cmd, uint16_t size,
                     uint8_t * write_buffer);
 STATUS send_reset_rx(SPP_Handler* state);
 STATUS spp_send_receive_cmd(SPP_Handler* state, spp_command_t cmd,

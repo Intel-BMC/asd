@@ -64,6 +64,7 @@ STATUS asd_target_init(config* asd_cfg)
     }
     if (status == ST_OK) {
         if(supported) {
+            target_set_app_config(asd_cfg);
             status = asd_msg_init(asd_cfg);
         } else {
             status = ST_ERR;
@@ -131,6 +132,16 @@ STATUS asd_target_ioctl(void* input, void* output, unsigned int cmd)
                 break;
             bus_options * target_bus_options = (bus_options *)output;
             status = target_get_i2c_i3c_config(target_bus_options);
+            break;
+        case IOCTL_TARGET_GET_PLATFORM_BUS_CONFIG:
+            if (output == NULL)
+                break;
+            asd_target_platform_config * platform_cfg =
+                (asd_target_platform_config *)output;
+            if (platform_cfg->busopt == NULL || platform_cfg->cfg == NULL)
+                break;
+            status = target_get_platform_config(platform_cfg->busopt,
+                                                platform_cfg->cfg);
             break;
     }
     return status;

@@ -63,6 +63,7 @@ typedef enum
     ASD_LogStream_Daemon = 32,
     ASD_LogStream_SDK = 64,
     ASD_LogStream_SPP = 128,
+    ASD_LogStream_MPSSE = 256,
     ASD_LogStream_All = 0xFFFF,
 } ASD_LogStream;
 
@@ -132,6 +133,8 @@ static inline char* streamtostring(ASD_LogStream stream)
         return "SDK";
     if (stream == ASD_LogStream_SPP)
         return "I3C_DBG";
+    if (stream == ASD_LogStream_MPSSE)
+        return "MPSSE";
     if (stream == ASD_LogStream_All)
         return "All";
     return "Unknown-Stream";

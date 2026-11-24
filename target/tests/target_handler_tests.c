@@ -42,6 +42,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "logging.h"
 #include "../target_handler.h"
+#include "../ftdi_handler.h"
 #include "cmocka.h"
 
 #define FAKE_FILE_HANDLE 345
@@ -57,7 +58,7 @@ int __wrap_open(const char* pathname, int flags, int mode)
 int __real_lseek(int fd, off_t offset, int whence);
 int __wrap_lseek(int fd, off_t offset, int whence)
 {
-    if (fd == FAKE_FILE_HANDLE)
+    if (fd != FAKE_FILE_HANDLE)
         return __real_lseek(fd, offset, whence);
 
     return 0;
@@ -591,6 +592,27 @@ STATUS __wrap_dbus_process_event(Dbus_Handle* state)
 // Global control for SPP stub behavior in tests
 static uint8_t SPP_DEVICE_COUNT = 0;
 static SPP_Handler mock_spp_handler;
+
+int ftdi_gpio_get_poll_fd(Target_Control_Handle* state)
+{
+    if (!state || !state->ftdi_handler ||
+        !state->ftdi_handler->ftdi_gpio.polling)
+        return -1;
+    return state->ftdi_handler->ftdi_gpio.timer_fd;
+}
+
+STATUS ftdi_gpio_poll(Target_Control_Handle* state, ASD_EVENT* event)
+{
+    (void)state;
+    (void)event;
+    return ST_OK;
+}
+
+STATUS ftdi_gpio_deinit(Target_Control_Handle* state)
+{
+    (void)state;
+    return ST_OK;
+}
 
 // Stubs for functions referenced by target_handler.c but not under test
 STATUS spp_bus_device_count(SPP_Handler* state, uint8_t* count)
@@ -1168,43 +1190,104 @@ void target_initialize_gpiod_line_event_get_fd_failure_test(void** state)
 
 void target_initialize_xdp_check_failed_test(void** state)
 {
-    // Simplified: XDP pin read returns error -> target_initialize fails
     (void)state; /* unused */
     DBUS_HANDLE = &DBUS;
     dbus_helper_call_count = 0;
     Target_Control_Handle* handle = TargetHandler();
     assert_non_null(handle);
-    // All pins start as PIN_GPIOD from TargetHandler, clear to PIN_NONE
-    // so initialize_gpios returns ST_ERR immediately
     clear_all_pins(handle);
+    handle->gpios[BMC_XDP_PRST_IN].read = test_read_gpio_pin;
+    GPIO_GET_VALUE_RESULT = ST_ERR;
+    expect_any(__wrap_gpio_get_value, fd);
+    expect_any(__wrap_gpio_get_value, value);
     assert_int_equal(ST_ERR, target_initialize(handle, false));
     free(handle);
 }
 
 void target_initialize_xdp_connected_test(void** state)
 {
-    // Simplified: init fails because no pins configured
     (void)state; /* unused */
     DBUS_HANDLE = &DBUS;
     dbus_helper_call_count = 0;
     Target_Control_Handle* handle = TargetHandler();
     assert_non_null(handle);
     clear_all_pins(handle);
+    handle->gpios[BMC_XDP_PRST_IN].read = test_read_gpio_pin;
+    GPIO_GET_VALUE_RESULT = ST_OK;
+    GPIO_GET_VALUE_VALUE = 1;
+    expect_any(__wrap_gpio_get_value, fd);
+    expect_any(__wrap_gpio_get_value, value);
     assert_int_equal(ST_ERR, target_initialize(handle, true));
     free(handle);
 }
 
 void target_initialize_debug_enable_failed_test(void** state)
 {
-    // Simplified: init fails because no pins configured
     (void)state; /* unused */
     DBUS_HANDLE = &DBUS;
     dbus_helper_call_count = 0;
     Target_Control_Handle* handle = TargetHandler();
     assert_non_null(handle);
     clear_all_pins(handle);
+    handle->gpios[BMC_XDP_PRST_IN].read = test_read_gpio_pin;
+    handle->gpios[BMC_DEBUG_EN_N].write = test_write_gpio_pin;
+    GPIO_GET_VALUE_RESULT = ST_OK;
+    GPIO_GET_VALUE_VALUE = 0;
+    expect_any(__wrap_gpio_get_value, fd);
+    expect_any(__wrap_gpio_get_value, value);
+    STATUS results[] = {ST_ERR};
+    int values[] = {1};
+    GPIO_SET_VALUE_INDEX = 0;
+    wrap_pin_set_values(PIN_GPIO, values, results, 1);
     assert_int_equal(ST_ERR, target_initialize(handle, false));
     free(handle);
+}
+
+void target_initialize_all_pin_none_success_test(void** state)
+{
+    (void)state;
+    config cfg = {0};
+    for (int index = 0; index < NUM_GPIOS; index++)
+    {
+        snprintf(cfg.pins[index].pin, sizeof(cfg.pins[index].pin), "%s",
+                 TARGET_CONTROL_GPIO_STRINGS[index]);
+        snprintf(cfg.pins[index].type, sizeof(cfg.pins[index].type),
+                 "PIN_NONE");
+    }
+    DBUS_HANDLE = &DBUS;
+    dbus_helper_call_count = 0;
+    target_set_app_config(&cfg);
+    Target_Control_Handle* handle = TargetHandler();
+    target_set_app_config(NULL);
+    assert_non_null(handle);
+    for (int index = 0; index < NUM_GPIOS; index++)
+        assert_int_equal(PIN_NONE, handle->gpios[index].type);
+
+    expect_any(__wrap_dbus_initialize, state);
+    DBUS_INITIALIZE_RESULT = ST_OK;
+    assert_int_equal(ST_OK, target_initialize(handle, true));
+    assert_true(handle->initialized);
+    assert_false(handle->xdp_present);
+    free(handle);
+}
+
+void target_event_power_pin_none_test(void** state)
+{
+    (void)state;
+    Target_Control_Handle handle = {0};
+    const Target_Control_GPIOS pins[] = {
+        BMC_CPU_PWRGD, BMC_PWRGD2, BMC_PWRGD3};
+    TargetEventFunctionPtr handlers[] = {
+        on_power_event, on_power2_event, on_power3_event};
+
+    for (int index = 0; index < 3; index++)
+    {
+        handle.gpios[pins[index]].type = PIN_NONE;
+        handle.gpios[pins[index]].read = test_read_gpio_pin;
+        ASD_EVENT event = ASD_EVENT_PWRFAIL;
+        assert_int_equal(ST_OK, handlers[index](&handle, &event));
+        assert_int_equal(ASD_EVENT_NONE, event);
+    }
 }
 
 void target_initialize_success_test(void** state)
@@ -2021,11 +2104,50 @@ void target_get_fds_spp_handler_test(void** state)
     SPP_DEVICE_COUNT = 0;
 }
 
+void target_get_fds_full_array_with_ftdi_timer_test(void** state)
+{
+    (void)state;
+    Target_Control_Handle handle = {0};
+    FTDI_Handler ftdi_handler = {0};
+    target_fdarr_t fds = {{0}};
+    int num_fds = 0;
+
+    handle.initialized = true;
+    handle.event_cfg.report_PRDY = true;
+    handle.gpios[BMC_CPU_PWRGD].type = PIN_GPIOD;
+    handle.gpios[BMC_PRDY_N].fd = 9;
+    handle.gpios[BMC_PLTRST_B].fd = 8;
+    handle.gpios[BMC_CPU_PWRGD].fd = 7;
+    handle.gpios[BMC_XDP_PRST_IN].fd = 6;
+    handle.gpios[BMC_PWRGD2].fd = 5;
+    handle.gpios[BMC_PWRGD3].fd = 4;
+    Dbus_Handle dbus = {0};
+    dbus.fd = 3;
+    handle.dbus = &dbus;
+    for (int i = 0; i < MAX_SPP_BUS_DEVICES; i++)
+    {
+        mock_spp_handler.spp_dev_handlers[i] = 100 + i;
+    }
+    handle.spp_handler = &mock_spp_handler;
+    SPP_DEVICE_COUNT = MAX_SPP_BUS_DEVICES;
+    handle.ftdi_handler = &ftdi_handler;
+    ftdi_handler.ftdi_gpio.polling = true;
+    ftdi_handler.ftdi_gpio.timer_fd = 200;
+
+    assert_int_equal(ST_OK, target_get_fds(&handle, &fds, &num_fds));
+    assert_int_equal(sizeof(fds) / sizeof(fds[0]), num_fds);
+    assert_int_equal(107, fds[14].fd);
+    assert_int_equal(200, fds[15].fd);
+    assert_int_equal(POLLIN, fds[15].events);
+
+    SPP_DEVICE_COUNT = 0;
+}
+
 void target_event_invalid_state_test(void** state)
 {
     (void)state; /* unused */
     ASD_EVENT event;
-    Target_Control_Handle handle;
+    Target_Control_Handle handle = {0};
     handle.initialized = false;
     struct pollfd poll_fd;
     poll_fd.fd = 1;
@@ -2684,6 +2806,8 @@ int main()
         cmocka_unit_test(target_initialize_xdp_check_failed_test),
         cmocka_unit_test(target_initialize_xdp_connected_test),
         cmocka_unit_test(target_initialize_debug_enable_failed_test),
+        cmocka_unit_test(target_initialize_all_pin_none_success_test),
+        cmocka_unit_test(target_event_power_pin_none_test),
         // cmocka_unit_test_prestate(target_initialize_success_test, &gpio),
         // cmocka_unit_test_prestate(target_initialize_success_test, &gpiod),
         cmocka_unit_test_prestate(target_initialize_powergood_pin_handler_test,
@@ -2731,6 +2855,7 @@ int main()
         cmocka_unit_test(target_get_fds_not_initialized_test),
         cmocka_unit_test(target_get_fds_success_test),
         cmocka_unit_test(target_get_fds_spp_handler_test),
+        cmocka_unit_test(target_get_fds_full_array_with_ftdi_timer_test),
         cmocka_unit_test(target_event_invalid_state_test),
         cmocka_unit_test_setup_teardown(
             target_event_power_event_gpio_get_value_failure_test, setup,

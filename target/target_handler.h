@@ -55,10 +55,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define TARGET_JSON_MAX_LABEL_SIZE 40
 #define PIN_NAME_MAX_SIZE 40
 
-// Use this macro to override the i2c/i3c bus configuration described on the
-// entity manager ASD dbus object.
-//#define PLATFORM_IxC_LOCAL_CONFIG
-
 typedef enum
 {
     READ_TYPE_MIN = -1,
@@ -126,6 +122,8 @@ static const Target_Control_GPIOS ASD_PIN_TO_GPIO[] = {
 
 typedef struct Target_Control_Handle Target_Control_Handle;
 
+struct FTDI_Handler;
+
 typedef STATUS (*TargetReadFunctionPtr)(Target_Control_Handle* state,
                                         int pin, int * value);
 typedef STATUS (*TargetWriteFunctionPtr)(Target_Control_Handle* state,
@@ -137,7 +135,8 @@ typedef STATUS (*TargetEventFunctionPtr)(Target_Control_Handle* state,
     FUNC(PIN_NONE)                                                             \
     FUNC(PIN_GPIO)                                                             \
     FUNC(PIN_DBUS)                                                             \
-    FUNC(PIN_GPIOD)
+    FUNC(PIN_GPIOD)                                                            \
+    FUNC(PIN_FTDI)
 
 typedef enum
 {
@@ -173,6 +172,7 @@ struct Target_Control_Handle
     int spp_fd;
     SPP_Handler* spp_handler;
     uint32_t chain_select_delay_us;
+    struct FTDI_Handler* ftdi_handler;
 };
 
 typedef struct data_json_map
@@ -207,5 +207,8 @@ STATUS on_power2_event(Target_Control_Handle* state, ASD_EVENT* event);
 STATUS on_power3_event(Target_Control_Handle* state, ASD_EVENT* event);
 STATUS initialize_powergood_pin_handler(Target_Control_Handle* state);
 STATUS target_get_i2c_i3c_config(bus_options* busopt);
+STATUS target_get_platform_config(bus_options* busopt, config* cfg);
 void target_chain_select_delay(Target_Control_Handle* state);
+// Command line overrides (pins, chain select delay) applied by TargetHandler().
+void target_set_app_config(const config* cfg);
 #endif // _TARGET_CONTROL_HANDLER_H_

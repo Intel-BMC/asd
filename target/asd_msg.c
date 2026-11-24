@@ -181,6 +181,136 @@ STATUS dev_flock(uint8_t bus, int op)
     return status;
 }
 
+static STATUS jtag_padding(void* handler, JTAGPaddingTypes padding,
+                           unsigned int value)
+{
+    return JTAG_set_padding((JTAG_Handler*)handler, padding, value);
+}
+
+static STATUS jtag_reset(void* handler)
+{
+    return JTAG_tap_reset((JTAG_Handler*)handler);
+}
+
+static STATUS jtag_set_state(void* handler, enum jtag_states state)
+{
+    return JTAG_set_tap_state((JTAG_Handler*)handler, state);
+}
+
+static STATUS jtag_get_state(void* handler, enum jtag_states* state)
+{
+    return JTAG_get_tap_state((JTAG_Handler*)handler, state);
+}
+
+static STATUS jtag_shift(void* handler, unsigned int bits,
+                         unsigned int input_bytes, unsigned char* input,
+                         unsigned int output_bytes, unsigned char* output,
+                         enum jtag_states end_state)
+{
+    return JTAG_shift((JTAG_Handler*)handler, bits, input_bytes, input,
+                      output_bytes, output, end_state);
+}
+
+static STATUS jtag_wait(void* handler, unsigned int cycles)
+{
+    return JTAG_wait_cycles((JTAG_Handler*)handler, cycles);
+}
+
+static STATUS jtag_clock(void* handler, unsigned int tck)
+{
+    return JTAG_set_jtag_tck((JTAG_Handler*)handler, tck);
+}
+
+static STATUS ftdi_padding(void* handler, JTAGPaddingTypes padding,
+                           unsigned int value)
+{
+    return FTDI_set_padding((FTDI_Handler*)handler, padding, value);
+}
+
+static STATUS ftdi_reset(void* handler)
+{
+    return FTDI_tap_reset((FTDI_Handler*)handler);
+}
+
+static STATUS ftdi_set_state(void* handler, enum jtag_states state)
+{
+    return FTDI_set_tap_state((FTDI_Handler*)handler, (enum tapState_t)state);
+}
+
+static STATUS ftdi_get_state(void* handler, enum jtag_states* state)
+{
+    return FTDI_get_tap_state((FTDI_Handler*)handler, state);
+}
+
+static STATUS ftdi_shift(void* handler, unsigned int bits,
+                         unsigned int input_bytes, unsigned char* input,
+                         unsigned int output_bytes, unsigned char* output,
+                         enum jtag_states end_state)
+{
+    return FTDI_shift((FTDI_Handler*)handler, bits, input_bytes, input,
+                      output_bytes, output, (enum tapState_t)end_state);
+}
+
+static STATUS ftdi_wait(void* handler, unsigned int cycles)
+{
+    return FTDI_wait_cycles((FTDI_Handler*)handler, cycles);
+}
+
+static STATUS ftdi_clock(void* handler, unsigned int tck)
+{
+    return FTDI_set_jtag_tck((FTDI_Handler*)handler, tck);
+}
+
+static const JTAG_Interface_Ops jtag_ops = {
+    jtag_padding, jtag_reset, jtag_set_state, jtag_get_state, jtag_shift,
+    jtag_wait, jtag_clock};
+static const JTAG_Interface_Ops ftdi_ops = {
+    ftdi_padding, ftdi_reset, ftdi_set_state, ftdi_get_state, ftdi_shift,
+    ftdi_wait, ftdi_clock};
+
+static bool active_jtag_has_chain(void)
+{
+    if (msg_state.active_jtag.ops == &ftdi_ops)
+        return msg_state.ftdi_handler->active_chain != NULL;
+    return msg_state.jtag_handler->active_chain != NULL;
+}
+
+static JTAG_Interface backend_for_chain(scanChain chain)
+{
+    if (msg_state.asd_cfg->jtag.chains_type[chain] == ASD_CHAIN_TYPE_FTDI)
+        return (JTAG_Interface){&ftdi_ops, msg_state.ftdi_handler};
+    return (JTAG_Interface){&jtag_ops, msg_state.jtag_handler};
+}
+
+static const char* ftdi_config_source_name(ftdi_config_source source)
+{
+    switch (source)
+    {
+        case FTDI_CONFIG_SOURCE_NONE:
+            return "nothing";
+        case FTDI_CONFIG_SOURCE_XML:
+            return "a remote config command";
+        case FTDI_CONFIG_SOURCE_DBUS:
+            return "dbus";
+        case FTDI_CONFIG_SOURCE_HANDLER:
+            return "the code override";
+        case FTDI_CONFIG_SOURCE_APP_PARAM:
+            return "an --ftdi-buses app parameter";
+        default:
+            return "an unrecognized source";
+    }
+}
+
+static bool chain_type_configured(ASD_CHAIN_TYPE chain_type)
+{
+    for (int i = 0; i < MAX_SCAN_CHAINS; i++)
+    {
+        if (msg_state.asd_cfg->jtag.chains_type[i] == chain_type)
+            return true;
+    }
+    return false;
+}
+
 STATUS asd_msg_init(config* asd_cfg)
 {
     if (asd_cfg == NULL)
@@ -195,13 +325,16 @@ STATUS asd_msg_init(config* asd_cfg)
     else
     {
         msg_state.jtag_handler = JTAGHandler();
+        msg_state.ftdi_handler = FTDIHandler();
         msg_state.target_handler = TargetHandler();
         msg_state.buscfg = &asd_cfg->buscfg;
         msg_state.i2c_handler = I2CHandler(msg_state.buscfg);
         msg_state.i3c_handler = I3CHandler(msg_state.buscfg);
         msg_state.spp_handler = SPPHandler(msg_state.buscfg);
         msg_state.vprobe_handler = vProbeHandler();
-        if (!msg_state.jtag_handler || !msg_state.target_handler ||
+        if (!msg_state.jtag_handler ||
+            !msg_state.ftdi_handler ||
+            !msg_state.target_handler ||
             !msg_state.i2c_handler || !msg_state.i3c_handler ||
             !msg_state.spp_handler || !msg_state.vprobe_handler)
         {
@@ -218,6 +351,9 @@ STATUS asd_msg_init(config* asd_cfg)
             msg_state.in_msg.read_index = 0;
             msg_state.prdy_timeout = 0;
             msg_state.jtag_chain_mode = JTAG_CHAIN_SELECT_MODE_SINGLE;
+            msg_state.active_scan_chain = SCAN_CHAIN_0;
+            msg_state.active_jtag = (JTAG_Interface){&jtag_ops,
+                                                     msg_state.jtag_handler};
             instance = &msg_state;
             read_openbmc_version();
         }
@@ -265,6 +401,18 @@ STATUS asd_msg_free(void)
             }
             free(msg_state.jtag_handler);
             msg_state.jtag_handler = NULL;
+        }
+
+        if (msg_state.ftdi_handler)
+        {
+            if (FTDI_deinitialize(msg_state.ftdi_handler) != ST_OK)
+            {
+                ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
+                        ASD_LogOption_None,
+                        "Failed to de-initialize the FTDI handler");
+            }
+            free(msg_state.ftdi_handler);
+            msg_state.ftdi_handler = NULL;
         }
 
         if (msg_state.i2c_handler)
@@ -568,6 +716,51 @@ STATUS asd_msg_on_msg_recv(void)
                     }
                 break;
                 }
+            case REMOTE_PID_CMD:
+            {
+                uint64_t device_pids[MAX_SPP_BUS_DEVICES] = {0};
+                uint16_t response_size = 0;
+                if (msg_state.spp_handler != NULL)
+                    {
+                    result = spp_bus_pid(msg_state.spp_handler, device_pids);
+                    // Log PIDs for all devices
+                    for (int i = 0; i < MAX_SPP_BUS_DEVICES; i++)
+                    {
+                        ASD_log(ASD_LogLevel_Info, ASD_LogStream_JTAG,
+                                ASD_LogOption_None,
+                                "GET_I3C_DEBUG_PID: PID[%d]=0x%012llx",
+                                i, (unsigned long long)device_pids[i]);
+                    }
+                    // Pack response: PIDs only (6 bytes per device), starting at buffer[1]
+                    response_size = 0;
+                    for(int i = 0; i < MAX_SPP_BUS_DEVICES; i++)
+                    {
+                        // Store 6-byte (48-bit) PID in little-endian format at buffer[1+response_size]
+                        uint8_t *pid_ptr = &msg_state.out_msg.buffer[1 + response_size];
+                        pid_ptr[0] = (uint8_t)(device_pids[i] & 0xFF);
+                        pid_ptr[1] = (uint8_t)((device_pids[i] >> 8) & 0xFF);
+                        pid_ptr[2] = (uint8_t)((device_pids[i] >> 16) & 0xFF);
+                        pid_ptr[3] = (uint8_t)((device_pids[i] >> 24) & 0xFF);
+                        pid_ptr[4] = (uint8_t)((device_pids[i] >> 32) & 0xFF);
+                        pid_ptr[5] = (uint8_t)((device_pids[i] >> 40) & 0xFF);
+                        response_size += 6;
+                    }
+                    ASD_log(ASD_LogLevel_Info, ASD_LogStream_JTAG,
+                            ASD_LogOption_None,
+                            "GET_I3C_DEBUG_PID: response_size=%u", response_size);
+                    ASD_log_buffer(ASD_LogLevel_Info, ASD_LogStream_JTAG,
+                            ASD_LogOption_None, msg_state.out_msg.buffer,
+                            response_size + 1, "GET_I3C_DEBUG_PID response");
+                    msg_state.out_msg.header.size_lsb = (uint8_t)(response_size & 0xFF);
+                    msg_state.out_msg.header.size_msb = (uint8_t)(response_size >> 8);
+                }
+                else
+                {
+                    msg_state.out_msg.header.size_lsb = 0;
+                    msg_state.out_msg.header.size_msb = 0;
+                }
+                break;
+            }
             case SUPPORTED_SPP_BULK_MODE_CMD:
             {
                     uint8_t spp_bulk_mode_support =
@@ -704,6 +897,99 @@ STATUS asd_msg_on_msg_recv(void)
                             "AGENT_CONFIG_TYPE_SPP_BULK_SETTINGS %d",
                             *spp_bulk_mode);
                 }
+                else if (*config_type == AGENT_CONFIG_TYPE_FTDI_CONFIG)
+                {
+                    // busIndex(1) + VID(2) + PID(2) + Channel(1) +
+                    // Divisor(4) + Description(20), all big-endian.
+                    // The 4-byte clock field is an MPSSE clock divisor,
+                    // not hertz: TCK = 6 MHz / (1 + divisor). Only the
+                    // name changes here; the wire layout is unchanged.
+                    uint8_t* ftdi_data = get_packet_data(&packet, 30);
+
+                    if (!ftdi_data)
+                    {
+                        ASD_log(ASD_LogLevel_Error, ASD_LogStream_JTAG,
+                                ASD_LogOption_None,
+                                "FTDI remote config: short packet, 30 bytes "
+                                "of configuration data expected. Nothing "
+                                "applied.");
+                        break;
+                    }
+
+                    uint8_t bus_index = ftdi_data[0];
+                    uint16_t vid = (ftdi_data[1] << 8) | ftdi_data[2];
+                    uint16_t pid = (ftdi_data[3] << 8) | ftdi_data[4];
+                    uint8_t channel = ftdi_data[5];
+                    uint32_t clock_divisor = ((uint32_t)ftdi_data[6] << 24) |
+                                         ((uint32_t)ftdi_data[7] << 16) |
+                                         ((uint32_t)ftdi_data[8] << 8) |
+                                         (uint32_t)ftdi_data[9];
+                    const uint8_t* description = &ftdi_data[10];
+
+                    char requested_description[21];
+                    memcpy(requested_description, description, 20);
+                    requested_description[20] = '\0';
+
+                    if (bus_index >= MAX_SCAN_CHAINS)
+                    {
+                        ASD_log(ASD_LogLevel_Error, ASD_LogStream_JTAG,
+                                ASD_LogOption_None,
+                                "FTDI remote config for bus %d discarded: "
+                                "only buses 0 to %d exist.",
+                                bus_index, MAX_SCAN_CHAINS - 1);
+                        break;
+                    }
+
+                    ftdi_chain_config* chain =
+                        &msg_state.asd_cfg->buscfg.ftdi_chains[bus_index];
+
+                    if (chain->source == FTDI_CONFIG_SOURCE_NONE ||
+                        chain->source == FTDI_CONFIG_SOURCE_XML)
+                    {
+                        chain->vid = vid;
+                        chain->pid = pid;
+                        chain->channel = channel;
+                        chain->clock_divisor = clock_divisor;
+                        memcpy(chain->description, description,
+                               sizeof(chain->description));
+                        chain->description[sizeof(chain->description) - 1] =
+                            '\0';
+                        chain->configured = true;
+                        chain->source = FTDI_CONFIG_SOURCE_XML;
+
+                        ASD_log(ASD_LogLevel_Info, ASD_LogStream_JTAG,
+                                ASD_LogOption_None,
+                                "FTDI remote config applied to bus %d: VID "
+                                "0x%04x PID 0x%04x Channel %d Divisor %u "
+                                "Description '%s'",
+                                bus_index, vid, pid, channel, clock_divisor,
+                                requested_description);
+                    }
+                    else
+                    {
+                        ASD_log(ASD_LogLevel_Warning, ASD_LogStream_JTAG,
+                                ASD_LogOption_None,
+                                "FTDI remote config for bus %d not applied: "
+                                "%s configured this chain and takes "
+                                "priority. Requested VID 0x%04x PID 0x%04x "
+                                "Channel %d Divisor %u Description '%s'; "
+                                "the chain keeps VID 0x%04x PID 0x%04x "
+                                "Channel %d Divisor %u Description '%s'.",
+                                bus_index,
+                                ftdi_config_source_name(chain->source),
+                                vid, pid, channel, clock_divisor,
+                                requested_description,
+                                chain->vid, chain->pid, chain->channel,
+                                chain->clock_divisor,
+                                (const char*)chain->description);
+                    }
+
+                    msg_state.asd_cfg->jtag.chains_type[bus_index] =
+                        ASD_CHAIN_TYPE_FTDI;
+                    if (bus_index == msg_state.active_scan_chain)
+                        msg_state.active_jtag =
+                            backend_for_chain(msg_state.active_scan_chain);
+                }
                 break;
             }
             case LOOPBACK_CMD:
@@ -759,7 +1045,45 @@ STATUS asd_msg_on_msg_recv(void)
     {
         if (!msg_state.handlers_initialized)
         {
-            if (JTAG_initialize(msg_state.jtag_handler,
+            // Gives the code override a chance to declare/refine a chain's
+            // FTDI config before has_ftdi_chain below decides anything.
+            FTDI_resolve_config(msg_state.asd_cfg);
+            msg_state.active_jtag = backend_for_chain(msg_state.active_scan_chain);
+
+            bool has_ftdi_chain = chain_type_configured(ASD_CHAIN_TYPE_FTDI);
+            bool has_jtag_chain = chain_type_configured(ASD_CHAIN_TYPE_JTAG);
+
+            for (int i = 0; i < MAX_SCAN_CHAINS; i++)
+            {
+                ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
+                        ASD_LogOption_None, "Scan chain %d configured as %s",
+                        i,
+                        msg_state.asd_cfg->jtag.chains_type[i] ==
+                                ASD_CHAIN_TYPE_FTDI
+                            ? "FTDI"
+                            : "JTAG");
+            }
+
+            if (has_ftdi_chain)
+            {
+                if (FTDI_initialize(msg_state.ftdi_handler,
+                                    msg_state.buscfg->ftdi_chains,
+                                    msg_state.asd_cfg->jtag.chains_type)
+                    != ST_OK)
+                {
+                    result = ST_ERR;
+                    ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
+                            ASD_LogOption_None,
+                            "Failed to initialize the ftdi handler");
+                    send_error_message(msg, ASD_FAILURE_INIT_JTAG_HANDLER);
+                    return result;
+                }
+                // GPIO mapping for FTDI chains moved out of ftdi_chain_config;
+                // pending its own GPIO-type config mechanism.
+            }
+
+            if (has_jtag_chain &&
+                JTAG_initialize(msg_state.jtag_handler,
                                 msg_state.asd_cfg->jtag.mode ==
                                     JTAG_DRIVER_MODE_SOFTWARE) != ST_OK)
             {
@@ -968,11 +1292,14 @@ void process_message()
 
     if (msg->header.type == JTAG_TYPE)
     {
-        if (msg_state.jtag_handler == NULL ||
-            msg_state.jtag_handler->JTAG_driver_handle == -1)
+        bool backend_available = msg_state.active_jtag.ops == &ftdi_ops ?
+                     msg_state.ftdi_handler != NULL :
+                     msg_state.jtag_handler != NULL &&
+                     msg_state.jtag_handler->JTAG_driver_handle != -1;
+        if (!backend_available)
         {
             ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK, ASD_LogOption_None,
-                    "JTAG is not available, rejecting JTAG message");
+                    "Active JTAG backend is not available, rejecting message");
             send_error_message(msg, ASD_FAILURE_PROCESS_JTAG_MSG);
             return;
         }
@@ -1371,7 +1698,8 @@ STATUS process_jtag_message(struct asd_message* s_message)
             unsigned int number_of_cycles = *data_ptr;
             if (number_of_cycles == 0)
                 number_of_cycles = 256;
-            status = JTAG_wait_cycles(msg_state.jtag_handler, number_of_cycles);
+            status = msg_state.active_jtag.ops->wait_cycles(
+                msg_state.active_jtag.handler, number_of_cycles);
             if (status != ST_OK)
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
@@ -1401,7 +1729,8 @@ STATUS process_jtag_message(struct asd_message* s_message)
         }
         else if (cmd == TAP_RESET)
         {
-            status = JTAG_tap_reset(msg_state.jtag_handler);
+            status = msg_state.active_jtag.ops->tap_reset(
+                msg_state.active_jtag.handler);
             if (status != ST_OK)
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
@@ -1444,7 +1773,7 @@ STATUS process_jtag_message(struct asd_message* s_message)
         }
         else if (cmd >= TAP_STATE_MIN && cmd <= TAP_STATE_MAX)
         {
-            if (msg_state.jtag_handler->active_chain == NULL)
+            if (!active_jtag_has_chain())
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None,
@@ -1452,8 +1781,8 @@ STATUS process_jtag_message(struct asd_message* s_message)
                 status = ST_ERR;
                 break;
             }
-            status = JTAG_set_tap_state(
-                msg_state.jtag_handler,
+            status = msg_state.active_jtag.ops->set_tap_state(
+                msg_state.active_jtag.handler,
                 (enum jtag_states)(cmd & (uint8_t)TAP_STATE_MASK));
             if (status != ST_OK)
             {
@@ -1468,7 +1797,7 @@ STATUS process_jtag_message(struct asd_message* s_message)
             uint8_t num_of_bits = 0;
             uint8_t num_of_bytes = 0;
 
-            if (msg_state.jtag_handler->active_chain == NULL)
+            if (!active_jtag_has_chain())
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None,
@@ -1497,8 +1826,9 @@ STATUS process_jtag_message(struct asd_message* s_message)
                         "determine_shift_end_state failed, %d", status);
                 break;
             }
-            status = JTAG_shift(msg_state.jtag_handler, num_of_bits, num_of_bytes,
-                                data_ptr, 0, NULL, end_state);
+            status = msg_state.active_jtag.ops->shift(
+                msg_state.active_jtag.handler, num_of_bits, num_of_bytes,
+                data_ptr, 0, NULL, end_state);
             if (status != ST_OK)
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
@@ -1511,7 +1841,7 @@ STATUS process_jtag_message(struct asd_message* s_message)
             uint8_t num_of_bits = 0;
             uint8_t num_of_bytes = 0;
 
-            if (msg_state.jtag_handler->active_chain == NULL)
+            if (!active_jtag_has_chain())
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None,
@@ -1540,9 +1870,10 @@ STATUS process_jtag_message(struct asd_message* s_message)
                         "determine_shift_end_state failed, %d", status);
                 break;
             }
-            status = JTAG_shift(
-                msg_state.jtag_handler, num_of_bits, 0, NULL, num_of_bytes,
-                &(msg_state.out_msg.buffer[response_cnt]), end_state);
+            status = msg_state.active_jtag.ops->shift(
+                msg_state.active_jtag.handler, num_of_bits, 0, NULL,
+                num_of_bytes, &(msg_state.out_msg.buffer[response_cnt]),
+                end_state);
             if (status != ST_OK)
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
@@ -1556,7 +1887,7 @@ STATUS process_jtag_message(struct asd_message* s_message)
             uint8_t num_of_bits = 0;
             uint8_t num_of_bytes = 0;
 
-            if (msg_state.jtag_handler->active_chain == NULL)
+            if (!active_jtag_has_chain())
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None,
@@ -1594,10 +1925,10 @@ STATUS process_jtag_message(struct asd_message* s_message)
                         "determine_shift_end_state failed, %d", status);
                 break;
             }
-            status =
-                JTAG_shift(msg_state.jtag_handler, num_of_bits, num_of_bytes,
-                           data_ptr, num_of_bytes,
-                           &(msg_state.out_msg.buffer[response_cnt]), end_state);
+            status = msg_state.active_jtag.ops->shift(
+                msg_state.active_jtag.handler, num_of_bits, num_of_bytes,
+                data_ptr, num_of_bytes,
+                &(msg_state.out_msg.buffer[response_cnt]), end_state);
             if (status != ST_OK)
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
@@ -1639,6 +1970,16 @@ STATUS process_jtag_message(struct asd_message* s_message)
         }
     }
     return status;
+}
+
+// Guards every append into the fixed-size SPP response buffer. The write for a
+// single command (header bytes plus any device reply) must fit completely, so
+// callers check the exact byte count before writing rather than relying on the
+// loop-top cursor test, which only bounds where an iteration starts.
+static bool spp_response_fits(u_int32_t response_cnt, u_int32_t bytes_to_add)
+{
+    return bytes_to_add <= MAX_DATA_SIZE &&
+           response_cnt <= (MAX_DATA_SIZE - bytes_to_add);
 }
 
 STATUS process_spp_message(struct asd_message* s_message)
@@ -1853,6 +2194,19 @@ STATUS process_spp_message(struct asd_message* s_message)
             {
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SPP, ASD_LogOption_None,
                         "asd_msg failed to select device: %d", address);
+                break;
+            }
+
+            // spp_receive() writes up to SPP_MAX_RECEIVE_BYTES at
+            // response_cnt + SPP_RECEIVE_COMMAND_SIZE regardless of the length
+            // requested, so the whole reply must be budgeted before the call.
+            if (!spp_response_fits(response_cnt, SPP_RECEIVE_COMMAND_SIZE +
+                                                 SPP_MAX_RECEIVE_BYTES))
+            {
+                ASD_log(ASD_LogLevel_Error, ASD_LogStream_SPP,
+                        ASD_LogOption_None,
+                        "SPP receive response would overflow buffer");
+                status = ST_ERR;
                 break;
             }
 
@@ -2422,7 +2776,8 @@ STATUS write_cfg(const writeCfg cmd, struct packet_data* packet)
                     divisorVal, tCLK);
 #endif
 
-            status = JTAG_set_jtag_tck(msg_state.jtag_handler, tCLK);
+            status = msg_state.active_jtag.ops->set_jtag_tck(
+                msg_state.active_jtag.handler, tCLK);
             if (status != ST_OK)
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None, "Unable to set the JTAG TAP TCK!");
@@ -2446,8 +2801,9 @@ STATUS write_cfg(const writeCfg cmd, struct packet_data* packet)
             ASD_log(ASD_LogLevel_Debug, ASD_LogStream_SDK, ASD_LogOption_None,
                     "Setting DRPost padding to %d", data[0]);
 #endif
-            status = JTAG_set_padding(msg_state.jtag_handler,
-                                      JTAGPaddingTypes_DRPost, data[0]);
+            status = msg_state.active_jtag.ops->set_padding(
+                msg_state.active_jtag.handler, JTAGPaddingTypes_DRPost,
+                data[0]);
             if (status != ST_OK)
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None, "failed to set DRPost padding");
@@ -2471,8 +2827,9 @@ STATUS write_cfg(const writeCfg cmd, struct packet_data* packet)
             ASD_log(ASD_LogLevel_Debug, ASD_LogStream_SDK, ASD_LogOption_None,
                     "Setting DRPre padding to %d", data[0]);
 #endif
-            status = JTAG_set_padding(msg_state.jtag_handler,
-                                      JTAGPaddingTypes_DRPre, data[0]);
+            status = msg_state.active_jtag.ops->set_padding(
+                msg_state.active_jtag.handler, JTAGPaddingTypes_DRPre,
+                data[0]);
             if (status != ST_OK)
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None, "failed to set DRPre padding");
@@ -2496,9 +2853,9 @@ STATUS write_cfg(const writeCfg cmd, struct packet_data* packet)
             ASD_log(ASD_LogLevel_Debug, ASD_LogStream_SDK, ASD_LogOption_None,
                     "Setting IRPost padding to %d", (data[1] << 8) | data[0]);
 #endif
-            status =
-                JTAG_set_padding(msg_state.jtag_handler, JTAGPaddingTypes_IRPost,
-                                 (data[1] << 8) | data[0]);
+            status = msg_state.active_jtag.ops->set_padding(
+                msg_state.active_jtag.handler, JTAGPaddingTypes_IRPost,
+                (data[1] << 8) | data[0]);
             if (status != ST_OK)
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None, "failed to set IRPost padding");
@@ -2522,9 +2879,9 @@ STATUS write_cfg(const writeCfg cmd, struct packet_data* packet)
             ASD_log(ASD_LogLevel_Debug, ASD_LogStream_SDK, ASD_LogOption_None,
                     "Setting IRPre padding to %d", (data[1] << 8) | data[0]);
 #endif
-            status =
-                JTAG_set_padding(msg_state.jtag_handler, JTAGPaddingTypes_IRPre,
-                                 (data[1] << 8) | data[0]);
+            status = msg_state.active_jtag.ops->set_padding(
+                msg_state.active_jtag.handler, JTAGPaddingTypes_IRPre,
+                (data[1] << 8) | data[0]);
             if (status != ST_OK)
                 ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK,
                         ASD_LogOption_None, "failed to set IRPre padding");
@@ -2564,7 +2921,8 @@ static void check_shift_state_bundle_start(struct asd_message* s_message,
                                            int size)
 {
     enum jtag_states current_state;
-    if (JTAG_get_tap_state(msg_state.jtag_handler, &current_state) != ST_OK)
+    if (msg_state.active_jtag.ops->get_tap_state(
+            msg_state.active_jtag.handler, &current_state) != ST_OK)
         return;
 
     if (current_state != jtag_shf_dr && current_state != jtag_shf_ir)
@@ -2616,7 +2974,8 @@ STATUS determine_shift_end_state(ScanType scan_type,
 
     // First we will get the default end_state, to use if there are
     // no more bytes to read from the packet.
-    status = JTAG_get_tap_state(msg_state.jtag_handler, end_state);
+    status = msg_state.active_jtag.ops->get_tap_state(
+        msg_state.active_jtag.handler, end_state);
 
     if (status == ST_OK)
     {
@@ -3099,6 +3458,9 @@ STATUS asd_msg_get_fds(target_fdarr_t* fds, int* num_fds)
 
 static STATUS send_pin_event(ASD_EVENT value)
 {
+    if (value == ASD_EVENT_NONE)
+        return ST_OK;
+
     STATUS result;
     struct asd_message message = {{0}};
 
@@ -3412,6 +3774,8 @@ STATUS asd_msg_event(struct pollfd poll_fd)
 STATUS asd_write_set_active_chain_event(uint8_t scan_chain)
 {
     STATUS result;
+    JTAG_Interface backend = backend_for_chain((scanChain)scan_chain);
+
     result = target_write(msg_state.target_handler, PIN_TCK_MUX_SELECT,
                           scan_chain == SCAN_CHAIN_1);
     if (result != ST_OK)
@@ -3424,11 +3788,20 @@ STATUS asd_write_set_active_chain_event(uint8_t scan_chain)
     // Delay to allow TCK mux to settle after switching
     target_chain_select_delay(msg_state.target_handler);
 
-    result = JTAG_set_active_chain(msg_state.jtag_handler, (scanChain)scan_chain);
+    result = backend.ops == &ftdi_ops ?
+                 FTDI_set_active_chain(msg_state.ftdi_handler,
+                                       (scanChain)scan_chain) :
+                 JTAG_set_active_chain(msg_state.jtag_handler,
+                                       (scanChain)scan_chain);
     if (result != ST_OK)
     {
         ASD_log(ASD_LogLevel_Error, ASD_LogStream_SDK, ASD_LogOption_None,
                 "JTAG_set_active_chain failed, %d", result);
+    }
+    if (result == ST_OK)
+    {
+        msg_state.active_scan_chain = (scanChain)scan_chain;
+        msg_state.active_jtag = backend;
     }
     return result;
 }

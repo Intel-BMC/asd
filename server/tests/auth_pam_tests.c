@@ -35,8 +35,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <syslog.h>
+#include <time.h>
 
 #include "../auth_pam.h"
 #include "../authenticate.h"
@@ -57,6 +59,37 @@ void __wrap_ASD_log(ASD_LogLevel level, ASD_LogStream stream,
     // args);
     // fprintf(stderr, "%s\n", temporary_log_buffer);
     // va_end(args);
+}
+
+// Controllable clock for lockout regression tests. Default is a large base so
+// that zero-initialized static attempt timestamps in auth_pam.c fall outside
+// the sliding window and are not counted.
+static time_t MOCK_TIME = 1000000;
+time_t __wrap_time(time_t* t)
+{
+    if (t)
+        *t = MOCK_TIME;
+    return MOCK_TIME;
+}
+
+// Controllable peer address for per-source lockout tests. Soft mock: existing
+// tests get the default (all-zero) address without setting expectations.
+static struct in6_addr MOCK_PEER_ADDR;
+int __wrap_getpeername(int sockfd, struct sockaddr* addr, socklen_t* addrlen)
+{
+    (void)sockfd;
+    (void)addrlen;
+    struct sockaddr_in6* a6 = (struct sockaddr_in6*)addr;
+    memset(a6, 0, sizeof(*a6));
+    a6->sin6_family = AF_INET6;
+    a6->sin6_addr = MOCK_PEER_ADDR;
+    return 0;
+}
+
+void set_mock_peer(unsigned char last_byte)
+{
+    memset(&MOCK_PEER_ADDR, 0, sizeof(MOCK_PEER_ADDR));
+    MOCK_PEER_ADDR.s6_addr[15] = last_byte;
 }
 
 #define MAX_COMMANDS 20
@@ -634,6 +667,9 @@ void authpam_client_handshake_locked_out_test(void** state)
     Session session;
     ExtNet net_state;
     extnet_conn_t extconn;
+    // During an active lockout the server still exercises PAM on a random
+    // password to keep the response time constant (anti-timing side-channel),
+    // but must not re-arm the deadline.
     expect_RAND_bytes_success();
     expect_extnet_recv_success(false, (char*)version_passphrase,
                                strlen(version_passphrase));
@@ -641,6 +677,106 @@ void authpam_client_handshake_locked_out_test(void** state)
     expect_extnet_send(true, AUTH_HANDSHAKE_FAILURE);
     assert_int_equal(
         ST_ERR, authpam_hdlrs.client_handshake(&session, &net_state, &extconn));
+}
+
+// Regression test: a request arriving during an active lockout
+// must not push the deadline forward, and authentication must recover once the
+// original fixed deadline elapses. Uses the mocked clock (__wrap_time).
+void authpam_client_handshake_lockout_not_extended_test(void** state)
+{
+    (void)state;
+    char* good_pw = "correcthorse\n";
+    char bad_vp[265];
+    char good_vp[265];
+    memset(bad_vp, 0, sizeof(bad_vp));
+    bad_vp[0] = AUTH_HDR_VERSION;
+    memcpy(&bad_vp[1], "123abc\n", strlen("123abc\n"));
+    memset(good_vp, 0, sizeof(good_vp));
+    good_vp[0] = AUTH_HDR_VERSION;
+    memcpy(&good_vp[1], good_pw, strlen(good_pw));
+    Session session;
+    ExtNet net_state;
+    extnet_conn_t extconn;
+
+    // Start from a clean clock, well past any lockout/attempt state left by
+    // earlier tests.
+    MOCK_TIME = 2000000;
+
+    // Four failures within the window trigger the lockout (deadline = +60s).
+    do_failed_logon_attempt();
+    do_failed_logon_attempt();
+    do_failed_logon_attempt();
+    do_failed_logon_attempt();
+
+    // 30s into the lockout: request is rejected. PAM is still exercised on a
+    // random password (constant-time) but the deadline must NOT move. (With the
+    // bug this pushed it to 2000090.)
+    MOCK_TIME = 2000030;
+    expect_RAND_bytes_success();
+    expect_extnet_recv_success(false, (char*)bad_vp, strlen(bad_vp));
+    expect_authenticate(false, "x");
+    expect_extnet_send(true, AUTH_HANDSHAKE_FAILURE);
+    assert_int_equal(
+        ST_ERR, authpam_hdlrs.client_handshake(&session, &net_state, &extconn));
+
+    // 1s past the ORIGINAL 60s deadline the correct password must succeed.
+    // With the re-arming bug the deadline would be 2000090 and this would fail.
+    MOCK_TIME = 2000061;
+    expect_RAND_bytes_success();
+    expect_extnet_recv_success(false, (char*)good_vp, strlen(good_vp));
+    expect_authenticate(true, good_pw);
+    expect_session_get_authenticated_conn(ST_ERR);
+    expect_extnet_send(true, AUTH_HANDSHAKE_SUCCESS);
+    assert_int_equal(
+        ST_OK, authpam_hdlrs.client_handshake(&session, &net_state, &extconn));
+
+    MOCK_TIME = 1000000; // restore default for any later tests
+}
+
+// Regression test for the per-source lockout (granular identity tracking):
+// locking out one source address must not affect a different source.
+void authpam_client_handshake_lockout_per_source_test(void** state)
+{
+    (void)state;
+    char* good_pw = "correcthorse\n";
+    char good_vp[265];
+    memset(good_vp, 0, sizeof(good_vp));
+    good_vp[0] = AUTH_HDR_VERSION;
+    memcpy(&good_vp[1], good_pw, strlen(good_pw));
+    Session session;
+    ExtNet net_state;
+    extnet_conn_t extconn;
+
+    MOCK_TIME = 3000000;
+
+    // Lock out source A with four failures.
+    set_mock_peer(0xA1);
+    do_failed_logon_attempt();
+    do_failed_logon_attempt();
+    do_failed_logon_attempt();
+    do_failed_logon_attempt();
+
+    // Source B (different IP) is unaffected: the correct password succeeds.
+    set_mock_peer(0xB2);
+    expect_RAND_bytes_success();
+    expect_extnet_recv_success(false, (char*)good_vp, strlen(good_vp));
+    expect_authenticate(true, good_pw);
+    expect_session_get_authenticated_conn(ST_ERR);
+    expect_extnet_send(true, AUTH_HANDSHAKE_SUCCESS);
+    assert_int_equal(
+        ST_OK, authpam_hdlrs.client_handshake(&session, &net_state, &extconn));
+
+    // Source A is still locked out (constant-time: PAM is exercised, FAILURE).
+    set_mock_peer(0xA1);
+    expect_RAND_bytes_success();
+    expect_extnet_recv_success(false, (char*)good_vp, strlen(good_vp));
+    expect_authenticate(false, good_pw);
+    expect_extnet_send(true, AUTH_HANDSHAKE_FAILURE);
+    assert_int_equal(
+        ST_ERR, authpam_hdlrs.client_handshake(&session, &net_state, &extconn));
+
+    set_mock_peer(0);
+    MOCK_TIME = 1000000; // restore defaults
 }
 
 void pam_conversation_function_invalid_params_test(void** state)
@@ -799,6 +935,10 @@ int main()
         cmocka_unit_test(authpam_client_handshake_success_test),
         cmocka_unit_test(authpam_client_handshake_strip_null_test),
         cmocka_unit_test(authpam_client_handshake_locked_out_test),
+        cmocka_unit_test(
+            authpam_client_handshake_lockout_not_extended_test),
+        cmocka_unit_test(
+            authpam_client_handshake_lockout_per_source_test),
         cmocka_unit_test(pam_conversation_function_invalid_params_test),
         cmocka_unit_test_setup_teardown(
             pam_conversation_function_malloc_fail_test, setup, teardown),

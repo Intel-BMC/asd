@@ -34,7 +34,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <poll.h>
 
 #define MAX_DATA_SIZE 3000
-#define SUPPORTED_JTAG_CHAINS 1
+#define SUPPORTED_JTAG_CHAINS MAX_SCAN_CHAINS
 #define NO_JTAG_CHAINS 0
 #define SUPPORTED_I2C_BUSES 1
 #define HEADER_SIZE 4
@@ -48,7 +48,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Two simple rules for the version string are:
 // 1. less than 255 in length (or it will be truncated in the plugin)
 // 2. no dashes, as they are used later up the sw stack between components.
-static char asd_version[] = "ASD_BMC_v1.6.9";
+static char asd_version[] = "ASD_BMC_v1.7.0";
 
 #define TO_ENUM(ENUM) ENUM,
 #define TO_STRING(STRING) #STRING,
@@ -137,12 +137,14 @@ typedef enum
 #define LOOPBACK_CMD 18
 #define REMOTE_SPP_CONFIG_CMD 19
 #define SUPPORTED_SPP_BULK_MODE_CMD 20
+#define REMOTE_PID_CMD 22
 
 // AGENT_CONFIGURATION_CMD types
 #define AGENT_CONFIG_TYPE_LOGGING 1
 #define AGENT_CONFIG_TYPE_GPIO 2
 #define AGENT_CONFIG_TYPE_JTAG_SETTINGS 3
 #define AGENT_CONFIG_TYPE_SPP_BULK_MODE 4
+#define AGENT_CONFIG_TYPE_FTDI_CONFIG 5
 
 // This mask is used for extracting jtag driver mode from a command byte
 #define JTAG_DRIVER_MODE_MASK 0x01
@@ -396,6 +398,9 @@ typedef struct asd_i2c_msg
 //                  nnnnnnnn        LSB of n is included in the next byte
 #define SPP_RECEIVE 0x20
 #define SPP_RECEIVE_COMMAND_SIZE 4
+// spp_receive() always writes up to this many device bytes regardless of the
+// length the client requested, so response buffer checks must budget for it.
+#define SPP_MAX_RECEIVE_BYTES 255
 
 //  SPPSendCommand  00110000        SPP_SEND_COMMAND ID code
 //                  aaaaaaaa        BPK device address id (multisocket)
@@ -446,6 +451,7 @@ typedef struct asd_i2c_msg
 
 #define NUM_GPIOS 14
 #define NUM_DBUS_FDS 1
-typedef struct pollfd target_fdarr_t[NUM_GPIOS + NUM_DBUS_FDS];
+// Reserve one additional pollfd for the FTDI GPIO polling timer.
+typedef struct pollfd target_fdarr_t[NUM_GPIOS + NUM_DBUS_FDS + 1];
 
 #endif // COMMON_H

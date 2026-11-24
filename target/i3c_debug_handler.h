@@ -65,11 +65,16 @@ struct i3c_debug_action_ccc {
 #define I3C_DEBUG_IOCTL_GET_EVENT_DATA \
 	_IOWR(I3C_DEBUG_IOCTL_BASE, 0x43, struct i3c_get_event_data)
 
+#define I3C_DEBUG_IOCTL_GET_PID \
+        _IOR(I3C_DEBUG_IOCTL_BASE, 0x44, struct i3c_debug_get_pid)
 struct i3c_get_event_data {
 	__u16 data_len;
 	___u64 data_ptr;
 };
 
+struct i3c_debug_get_pid {
+    ___u64 pid;
+};
 
 enum i3cMsgType
 {

@@ -28,6 +28,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "asd_main.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <netdb.h>
@@ -39,7 +40,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#ifdef ASD_DBUS_SUPPORT
 #include <systemd/sd-journal.h>
+#else
+#include <syslog.h>
+#endif
 #include <unistd.h>
 
 #include "asd_target_interface.h"
@@ -142,6 +147,282 @@ bool validateCharInputs(char* input, char* bad_char, bool alphabetUpper,
     return goodValues;
 }
 
+// Parse an entire unsigned number. strtoul alone skips leading whitespace,
+// accepts a sign and stops at the first bad character, so "0x6010" read as
+// decimal would quietly become 0.
+static bool parse_ftdi_number(const char* s, int base, unsigned long max,
+                              unsigned long* out)
+{
+    char* end = NULL;
+    unsigned long n;
+
+    if (!isxdigit((unsigned char)s[0]) ||
+        (base == 10 && !isdigit((unsigned char)s[0])))
+        return false;
+    n = strtoul(s, &end, base);
+    if (end == s || *end != '\0' || n > max)
+        return false;
+    *out = n;
+    return true;
+}
+
+#define FTDI_KEY_VID (1u << 0)
+#define FTDI_KEY_PID (1u << 1)
+#define FTDI_KEY_CHANNEL (1u << 2)
+#define FTDI_KEY_CHAIN (1u << 3)
+#define FTDI_KEY_DESC (1u << 4)
+#define FTDI_KEY_DIV (1u << 5)
+#define FTDI_KEYS_REQUIRED (FTDI_KEY_VID | FTDI_KEY_PID | FTDI_KEY_CHANNEL)
+
+// One entry: vid=V:pid=P:channel=C[:chain=N][:desc=S][:div=D], in any order.
+// *chain_index holds the positional default on entry and the chosen chain on
+// return.
+static bool parse_ftdi_bus_entry(char* entry, ftdi_chain_config* chain,
+                                 int* chain_index)
+{
+    unsigned int seen = 0;
+    char* field = entry;
+
+    memset(chain, 0, sizeof(*chain));
+    chain->configured = true;
+    chain->devices = DEFAULT_DEVICES;
+    chain->clock_divisor = DEFAULT_CLOCK_DIVISOR;
+    snprintf((char*)chain->description, sizeof(chain->description), "%s",
+             DEFAULT_DESCRIPTION);
+    chain->source = FTDI_CONFIG_SOURCE_APP_PARAM;
+
+    while (field != NULL)
+    {
+        char* next = strchr(field, ':');
+        char* val = strchr(field, '=');
+        unsigned int key = 0;
+        unsigned long n = 0;
+        bool ok = false;
+
+        if (next != NULL)
+            *next++ = '\0';
+        if (val == NULL || val == field || val[1] == '\0')
+        {
+            fprintf(stderr, "Invalid FTDI bus field '%s': expected key=value\n",
+                    field);
+            return false;
+        }
+        *val++ = '\0';
+
+        if (strcmp(field, "vid") == 0)
+        {
+            key = FTDI_KEY_VID;
+            ok = parse_ftdi_number(val, 16, UINT16_MAX, &n);
+            chain->vid = (uint16_t)n;
+        }
+        else if (strcmp(field, "pid") == 0)
+        {
+            key = FTDI_KEY_PID;
+            ok = parse_ftdi_number(val, 16, UINT16_MAX, &n);
+            chain->pid = (uint16_t)n;
+        }
+        else if (strcmp(field, "channel") == 0)
+        {
+            key = FTDI_KEY_CHANNEL;
+            ok = parse_ftdi_number(val, 10, 4, &n);
+            chain->channel = (uint8_t)n;
+        }
+        else if (strcmp(field, "chain") == 0)
+        {
+            key = FTDI_KEY_CHAIN;
+            ok = parse_ftdi_number(val, 10, MAX_SCAN_CHAINS - 1, &n);
+            *chain_index = (int)n;
+        }
+        else if (strcmp(field, "desc") == 0)
+        {
+            key = FTDI_KEY_DESC;
+            ok = strlen(val) < sizeof(chain->description);
+            if (ok)
+                snprintf((char*)chain->description,
+                         sizeof(chain->description), "%s", val);
+        }
+        else if (strcmp(field, "div") == 0)
+        {
+            key = FTDI_KEY_DIV;
+            ok = parse_ftdi_number(val, 10, UINT32_MAX, &n) && n != 0;
+            chain->clock_divisor = (uint32_t)n;
+        }
+        else
+        {
+            fprintf(stderr, "Unknown FTDI bus key '%s'\n", field);
+            return false;
+        }
+
+        if (!ok || (seen & key))
+        {
+            fprintf(stderr, "Invalid or repeated FTDI bus value %s=%s\n",
+                    field, val);
+            return false;
+        }
+        seen |= key;
+        field = next;
+    }
+
+    if ((seen & FTDI_KEYS_REQUIRED) != FTDI_KEYS_REQUIRED)
+    {
+        fprintf(stderr, "FTDI bus entry needs vid=, pid= and channel=\n");
+        return false;
+    }
+    return true;
+}
+
+// --ftdi-buses=ENTRY[,ENTRY...]. An entry without chain= takes the chain
+// after the previous entry. Nothing is applied unless every entry is valid.
+static bool parse_ftdi_bus_overrides(const char* value, config* cfg)
+{
+    ftdi_chain_config chains[MAX_SCAN_CHAINS];
+    bool assigned[MAX_SCAN_CHAINS] = {false};
+    char copy[512];
+    char* cursor = copy;
+    int next_chain = 0;
+
+    if (!value || !cfg || value[0] == '\0' || strlen(value) >= sizeof(copy))
+        return false;
+    snprintf(copy, sizeof(copy), "%s", value);
+
+    while (cursor != NULL)
+    {
+        char* entry = cursor;
+        ftdi_chain_config chain;
+        int chain_index = next_chain;
+
+        cursor = strchr(cursor, ',');
+        if (cursor != NULL)
+            *cursor++ = '\0';
+
+        if (!parse_ftdi_bus_entry(entry, &chain, &chain_index))
+            return false;
+        if (chain_index >= MAX_SCAN_CHAINS || assigned[chain_index])
+        {
+            fprintf(stderr, "FTDI bus entry for chain %d is out of range or "
+                            "repeated\n", chain_index);
+            return false;
+        }
+        chains[chain_index] = chain;
+        assigned[chain_index] = true;
+        next_chain = chain_index + 1;
+    }
+
+    for (int i = 0; i < MAX_SCAN_CHAINS; i++)
+    {
+        if (assigned[i])
+        {
+            cfg->buscfg.ftdi_chains[i] = chains[i];
+            cfg->jtag.chains_type[i] = ASD_CHAIN_TYPE_FTDI;
+        }
+    }
+    return true;
+}
+
+// Copy value into dst, adding prefix when the short form is used
+// (e.g. "GPIOD" -> "PIN_GPIOD").
+static bool copy_pin_value(char* dst, const char* value, const char* prefix)
+{
+    int len = 0;
+    if (value[0] == '\0')
+        return false;
+    if (strncmp(value, prefix, strlen(prefix)) == 0)
+        len = snprintf(dst, ASD_PIN_CFG_STR_SIZE, "%s", value);
+    else
+        len = snprintf(dst, ASD_PIN_CFG_STR_SIZE, "%s%s", prefix, value);
+    return len > 0 && len < ASD_PIN_CFG_STR_SIZE;
+}
+
+// --pin=PIN[,name=LINE][,type=T][,direction=D][,edge=E][,active_low=0|1]
+// Examples using the default PRDY and PREQ settings (can be multiple entries):
+// --pin=BMC_PRDY_N,name=PRDY_N,type=GPIOD,direction=IN,edge=FALLING,active_low=1
+// --pin=BMC_PREQ_N,name=PREQ_N,type=GPIOD,direction=HIGH,edge=NONE,active_low=1
+static bool parse_pin_override(const char* value, config* cfg)
+{
+    char copy[256];
+    asd_pin_config pin_cfg;
+    asd_pin_config* slot = NULL;
+    char* saveptr = NULL;
+    char* token = NULL;
+
+    if (!value || !cfg || strlen(value) >= sizeof(copy))
+        return false;
+
+    for (const char* p = value; *p; p++)
+    {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' ||
+              *p == '.' || *p == ',' || *p == '='))
+        {
+            fprintf(stderr, "Invalid character in pin config: %c.\n", *p);
+            return false;
+        }
+    }
+
+    snprintf(copy, sizeof(copy), "%s", value);
+    memset(&pin_cfg, 0, sizeof(pin_cfg));
+
+    token = strtok_r(copy, ",", &saveptr);
+    if (token == NULL || strchr(token, '=') != NULL ||
+        strlen(token) >= ASD_PIN_CFG_STR_SIZE)
+        return false;
+    snprintf(pin_cfg.pin, sizeof(pin_cfg.pin), "%s", token);
+
+    for (int i = 0; i < NUM_GPIOS; i++)
+    {
+        if (strcmp(cfg->pins[i].pin, pin_cfg.pin) == 0)
+        {
+            slot = &cfg->pins[i];
+            pin_cfg = *slot;
+            break;
+        }
+        if (slot == NULL && cfg->pins[i].pin[0] == '\0')
+            slot = &cfg->pins[i];
+    }
+    if (slot == NULL)
+        return false;
+
+    while ((token = strtok_r(NULL, ",", &saveptr)) != NULL)
+    {
+        char* val = strchr(token, '=');
+        bool ok = false;
+        if (val == NULL)
+            return false;
+        *val++ = '\0';
+
+        if (strcmp(token, "name") == 0)
+        {
+            int len = snprintf(pin_cfg.name, sizeof(pin_cfg.name), "%s", val);
+            ok = len > 0 && len < (int)sizeof(pin_cfg.name);
+        }
+        else if (strcmp(token, "type") == 0)
+            ok = copy_pin_value(pin_cfg.type, val, "PIN_");
+        else if (strcmp(token, "direction") == 0)
+            ok = copy_pin_value(pin_cfg.direction, val, "GPIO_DIRECTION_");
+        else if (strcmp(token, "edge") == 0)
+            ok = copy_pin_value(pin_cfg.edge, val, "GPIO_EDGE_");
+        else if (strcmp(token, "active_low") == 0)
+        {
+            ok = true;
+            if (strcmp(val, "1") == 0 || strcmp(val, "true") == 0)
+                pin_cfg.active_low = ASD_PIN_ACTIVE_LOW_TRUE;
+            else if (strcmp(val, "0") == 0 || strcmp(val, "false") == 0)
+                pin_cfg.active_low = ASD_PIN_ACTIVE_LOW_FALSE;
+            else
+                ok = false;
+        }
+
+        if (!ok)
+        {
+            fprintf(stderr, "Invalid pin config field: %s\n", token);
+            return false;
+        }
+    }
+
+    *slot = pin_cfg;
+    return true;
+}
+
 bool process_command_line(int argc, char** argv, asd_args* args)
 {
     int c = 0;
@@ -178,7 +459,10 @@ bool process_command_line(int argc, char** argv, asd_args* args)
         ARG_HELP,
         ARG_XDP,
         ARG_TIMEOUT,
-        ARG_AUTO_SYNC_REMOTE_LOG
+        ARG_AUTO_SYNC_REMOTE_LOG,
+        ARG_FTDI_BUSES,
+        ARG_PIN,
+        ARG_CHAIN_SELECT_DELAY
     };
 
     struct option opts[] = {
@@ -188,6 +472,9 @@ bool process_command_line(int argc, char** argv, asd_args* args)
         {"log-time", 0, NULL, ARG_LOG_TIMESTAMP},
         {"idle-timeout", 1, NULL, ARG_TIMEOUT},
         {"auto-sync-log", 1, NULL, ARG_AUTO_SYNC_REMOTE_LOG},
+        {"ftdi-buses", 1, NULL, ARG_FTDI_BUSES},
+        {"pin", 1, NULL, ARG_PIN},
+        {"chain-select-delay", 1, NULL, ARG_CHAIN_SELECT_DELAY},
         {"help", 0, NULL, ARG_HELP},
         {NULL, 0, NULL, 0},
     };
@@ -416,6 +703,54 @@ bool process_command_line(int argc, char** argv, asd_args* args)
                 fprintf(stderr, "Ignore XDP presence\n");
                 break;
             }
+            case ARG_FTDI_BUSES:
+            {
+                if (!parse_ftdi_bus_overrides(optarg, &main_state.config))
+                {
+                    fprintf(stderr,
+                            "Error: invalid FTDI bus override format. Use "
+                            "vid=V:pid=P:channel=C[:chain=N][:desc=S][:div=D],...\n");
+                    showUsage(argv);
+                    return false;
+                }
+                break;
+            }
+            case ARG_PIN:
+            {
+                if (!parse_pin_override(optarg, &main_state.config))
+                {
+                    fprintf(stderr,
+                            "Error: invalid pin config. Use "
+                            "PIN[,name=LINE][,type=T][,direction=D][,edge=E]"
+                            "[,active_low=0|1]\n");
+                    showUsage(argv);
+                    return false;
+                }
+                break;
+            }
+            case ARG_CHAIN_SELECT_DELAY:
+            {
+                char ch = 0;
+                if (!validateCharInputs(optarg, &ch, false, false, true, false,
+                                        false, false))
+                {
+                    fprintf(stderr,
+                            "Invalid character in chain select delay: %c.\n",
+                            ch);
+                    showUsage(argv);
+                    return false;
+                }
+                unsigned long delay = strtoul(optarg, NULL, 10);
+                if (delay > UINT32_MAX)
+                {
+                    fprintf(stderr, "Chain select delay out of range\n");
+                    showUsage(argv);
+                    return false;
+                }
+                main_state.config.chain_select_delay.set = true;
+                main_state.config.chain_select_delay.us = (uint32_t)delay;
+                break;
+            }
             case ARG_LOG_LEVEL:
             {
                 char ch=0;
@@ -509,6 +844,7 @@ bool process_command_line(int argc, char** argv, asd_args* args)
             }
         }
     }
+
     return true;
 }
 
@@ -553,9 +889,10 @@ void showUsage(char** argv)
         "                               %s\n"
         "                               %s\n"
         "  --log-streams=<streams>    Specify Logging Streams (default: %s)\n"
-        "                             Multiple streams can be comma "
+        "                             Multiple streams can be comma\n"
         "                             separated.\n"
         "                             Streams:\n"
+        "                               %s\n"
         "                               %s\n"
         "                               %s\n"
         "                               %s\n"
@@ -570,13 +907,42 @@ void showUsage(char** argv)
         "                             settings for specified streams.\n"
         "                             STREAMS is a comma-separated list.\n"
         "                             Available: network,jtag,pins,i2c,test,daemon,\n"
-        "                             sdk,i3c_dbg,all\n"
+        "                             sdk,i3c_dbg,mpsse,all\n"
         "  --help                     Show this list\n"
+        "  --ftdi-buses=vid=V:pid=P:channel=C[:chain=N][:desc=S][:div=D],...\n"
+        "                             Override FTDI chains with one or more\n"
+        "                             USB devices mapped to scan chains. Entries\n"
+        "                             are comma-separated, one per scan chain;\n"
+        "                             fields are colon-separated key=value pairs\n"
+        "                             in any order. vid, pid and channel are\n"
+        "                             required. vid/pid are hexadecimal.\n"
+        "                             channel is the MPSSE channel: 1 is A,\n"
+        "                             2 is B. Two chains on one adapter repeat\n"
+        "                             the same vid/pid and differ only in\n"
+        "                             channel. chain defaults to the one after\n"
+        "                             the previous entry (0 for the first).\n"
+        "                             desc is the USB description (max 19\n"
+        "                             chars). div is a clock divisor, not\n"
+        "                             hertz: TCK = 6 MHz / (1 + div), so div=4\n"
+        "                             is 1.2 MHz and div=1 is 3 MHz. The\n"
+        "                             default is 4; 0 is rejected.\n"
+        "                             Examples: --ftdi-buses=vid=0x0403:pid=0x6010:channel=1:desc=FS0:div=10,vid=0x0403:pid=0x6011:channel=2:desc=FS1\n"
+        "                                       --ftdi-buses=chain=1:vid=0x0403:pid=0x6010:channel=2:div=4\n"
+        "  --pin=PIN[,name=LINE][,type=T][,direction=D][,edge=E][,active_low=0|1]\n"
+        "                             Override a target pin (repeatable). PIN is\n"
+        "                             e.g. BMC_CPU_PWRGD, POWER_BTN, RESET_BTN,\n"
+        "                             BMC_PREQ_N. T: GPIOD|DBUS|NONE|FTDI,\n"
+        "                             D: IN|OUT|HIGH|LOW, E: NONE|RISING|FALLING|BOTH\n"
+        "                             Example: --pin=POWER_BTN,name=POWER_OUT,type=GPIOD\n"
+        "  --chain-select-delay=<us>  Delay after JTAG chain select (ASD object\n"
+        "                             ChainSelectDelayUs).\n"
         "\n"
         "Examples:\n"
         "\n"
         "Log from the daemon and jtag at trace level.\n"
         "     asd --log-level=trace --log-streams=daemon,jtag\n"
+        "Trace the FTDI bytes on the wire, for diagnosing a scan chain.\n"
+        "     asd --log-level=debug --log-streams=mpsse\n"
         "Enable i2c bus 2 and bus 9.\n"
         "     asd -i 2,9\n"
         "\n"
@@ -585,6 +951,11 @@ void showUsage(char** argv)
         "\n"
         "Default logging, only listen on eth0.\n"
         "     asd -n eth0\n"
+        "\n"
+        "GPIO based power good/buttons and i2c bus 2.\n"
+        "     asd -i 2 --pin=BMC_CPU_PWRGD,name=SIO_POWER_GOOD,type=GPIOD \\\n"
+        "         --pin=POWER_BTN,name=POWER_OUT,type=GPIOD \\\n"
+        "         --pin=RESET_BTN,name=RESET_OUT,type=GPIOD\n"
         "\n",
         asd_version, argv[0], DEFAULT_PORT, DEFAULT_CERT_FILE,
         MAX_IxC_BUSES, MAX_IxC_BUSES,
@@ -598,6 +969,7 @@ void showUsage(char** argv)
         streamtostring(DEFAULT_LOG_STREAMS), streamtostring(ASD_LogStream_All),
         streamtostring(ASD_LogStream_Test), streamtostring(ASD_LogStream_I2C),
         streamtostring(ASD_LogStream_Pins), streamtostring(ASD_LogStream_JTAG),
+        streamtostring(ASD_LogStream_MPSSE),
         streamtostring(ASD_LogStream_Network),
         streamtostring(ASD_LogStream_Daemon),
         streamtostring(ASD_LogStream_SDK),
@@ -932,7 +1304,7 @@ STATUS process_new_client(asd_state* state, struct pollfd* poll_fds,
 {
     ASD_log(ASD_LogLevel_Warning, ASD_LogStream_Daemon, ASD_LogOption_None,
             "Client Connecting.");
-    extnet_conn_t new_extconn;
+    extnet_conn_t new_extconn = {0};
     STATUS result = ST_OK;
 
     if (!state || !poll_fds || !num_clients)
@@ -1056,20 +1428,39 @@ STATUS process_client_message(asd_state* state, const struct pollfd poll_fd)
 
     if (result == ST_OK && (b_data_pending || poll_fd.revents & POLLIN))
     {
-        result = ensure_client_authenticated(state, p_extconn);
-
-        if (result == ST_OK)
+        // Drive the non-blocking transport handshake to completion before
+        // authentication. Keeps the single event loop responsive under a
+        // slow-handshake (DoS) attack instead of blocking in SSL_accept().
+        if (!p_extconn->b_handshake_complete)
         {
-            result = asd_api_target_ioctl(NULL, NULL, IOCTL_TARGET_PROCESS_MSG);
+            result = state->extnet->p_hdlrs->process_handshake(state->extnet,
+                                                               p_extconn);
             if (result != ST_OK)
             {
-                on_client_disconnect(state);
+                // Handshake failed or exceeded its deadline; drop the client.
                 session_close(state->session, p_extconn);
             }
-            else
+            // If still pending or just completed, authentication runs on a
+            // later poll wakeup when the client sends its credentials.
+        }
+        else
+        {
+            result = ensure_client_authenticated(state, p_extconn);
+
+            if (result == ST_OK)
             {
-                result = session_set_data_pending(state->session, p_extconn,
-                                                  b_data_pending);
+                result = asd_api_target_ioctl(NULL, NULL,
+                                              IOCTL_TARGET_PROCESS_MSG);
+                if (result != ST_OK)
+                {
+                    on_client_disconnect(state);
+                    session_close(state->session, p_extconn);
+                }
+                else
+                {
+                    result = session_set_data_pending(state->session,
+                                                      p_extconn, b_data_pending);
+                }
             }
         }
     }
@@ -1132,6 +1523,13 @@ STATUS ensure_client_authenticated(asd_state* state, extnet_conn_t* p_extconn)
             }
             if (result == ST_OK)
             {
+                // Handshake and authentication stay non-blocking (DoS
+                // protection); the authenticated session uses bounded
+                // blocking I/O so high-latency links don't drop it.
+                result = extnet_set_session_blocking(state->extnet, p_extconn);
+            }
+            if (result == ST_OK)
+            {
 #ifdef ENABLE_DEBUG_LOGGING
                 ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Daemon,
                         ASD_LogOption_None,
@@ -1162,6 +1560,8 @@ STATUS on_client_connect(asd_state* state, extnet_conn_t* p_extcon)
 {
     STATUS result = ST_OK;
     static bus_options target_bus_options;
+    static ftdi_chain_config fetched_ftdi_chains[MAX_SCAN_CHAINS];
+    static ASD_CHAIN_TYPE fetched_chain_types[MAX_SCAN_CHAINS];
 
     if (!state || !p_extcon)
     {
@@ -1177,10 +1577,12 @@ STATUS on_client_connect(asd_state* state, extnet_conn_t* p_extcon)
 
         log_client_address(p_extcon);
 
-        result = asd_api_target_ioctl(NULL, &target_bus_options,
-                                      IOCTL_TARGET_GET_I2C_I3C_BUS_CONFIG);
-
-        if (result != ST_OK)
+        asd_target_interface_platform_config platform_cfg = {
+            .busopt = &target_bus_options,
+            .cfg = &state->config,
+        };
+        if (asd_api_target_ioctl(NULL, &platform_cfg,
+                                 IOCTL_TARGET_GET_PLATFORM_BUS_CONFIG) != ST_OK)
         {
 #ifdef ENABLE_DEBUG_LOGGING
             ASD_log(ASD_LogLevel_Warning, ASD_LogStream_Daemon,
@@ -1189,10 +1591,17 @@ STATUS on_client_connect(asd_state* state, extnet_conn_t* p_extcon)
 #endif
             // Non-fatal: proceed with all buses disabled (JTAG-only).
             // target_bus_options is already initialized to
-            // BUS_CONFIG_NOT_ALLOWED by target_get_i2c_i3c_config.
-            // coverity[unused_value] intentional: error recovery signaling
-            result = ST_OK;
+            // BUS_CONFIG_NOT_ALLOWED by target_get_platform_config.
         }
+
+        // set_config_defaults() below resets any FTDI chain not sourced
+        // from the CLI, so snapshot what was just read from dbus and
+        // reapply it afterwards (mirrors the FTDI ioctl previously being
+        // issued after set_config_defaults).
+        memcpy(fetched_ftdi_chains, state->config.buscfg.ftdi_chains,
+               sizeof(fetched_ftdi_chains));
+        memcpy(fetched_chain_types, state->config.jtag.chains_type,
+               sizeof(fetched_chain_types));
 
         if (state->args.busopt.enable_i2c || state->args.busopt.enable_i3c ||
             state->args.busopt.enable_spp)
@@ -1226,6 +1635,18 @@ STATUS on_client_connect(asd_state* state, extnet_conn_t* p_extcon)
             result = set_config_defaults(&state->config, &target_bus_options,
                                          &state->args.timeout);
         }
+
+        // Restore the dbus-sourced FTDI chains that set_config_defaults()
+        // just reset; CLI (APP_PARAM) overrides are untouched by defaults
+        // already, so only chains fetched from dbus need reapplying.
+        for (int i = 0; i < MAX_SCAN_CHAINS; i++)
+        {
+            if (fetched_ftdi_chains[i].source == FTDI_CONFIG_SOURCE_DBUS)
+            {
+                state->config.buscfg.ftdi_chains[i] = fetched_ftdi_chains[i];
+                state->config.jtag.chains_type[i] = fetched_chain_types[i];
+            }
+        }
     }
 
     if (result == ST_OK)
@@ -1248,6 +1669,27 @@ STATUS on_client_connect(asd_state* state, extnet_conn_t* p_extcon)
     }
 
     return result;
+}
+
+// Without libsystemd the event goes to syslog, without the Redfish fields.
+static int log_system_event(const char* message, const char* redfish_id,
+                            const char* redfish_args)
+{
+#ifdef ASD_DBUS_SUPPORT
+    if (redfish_args != NULL)
+    {
+        return sd_journal_send("MESSAGE=%s", message, "PRIORITY=%i", LOG_INFO,
+                               "REDFISH_MESSAGE_ID=%s", redfish_id,
+                               "REDFISH_MESSAGE_ARGS=%s", redfish_args, NULL);
+    }
+    return sd_journal_send("MESSAGE=%s", message, "PRIORITY=%i", LOG_INFO,
+                           "REDFISH_MESSAGE_ID=%s", redfish_id, NULL);
+#else
+    (void)redfish_id;
+    syslog(LOG_INFO, "%s%s%s", message, redfish_args ? " " : "",
+           redfish_args ? redfish_args : "");
+    return 0;
+#endif
 }
 
 void log_client_address(const extnet_conn_t* p_extcon)
@@ -1278,10 +1720,9 @@ void log_client_address(const extnet_conn_t* p_extcon)
                 "ASD is now connected %s", client_addr);
 #endif
         // Log ASD connection event into the systems logs
-        retcode = sd_journal_send(
-            "MESSAGE=At-Scale-Debug is now connected", "PRIORITY=%i", LOG_INFO,
-            "REDFISH_MESSAGE_ID=%s", "OpenBMC.0.1.AtScaleDebugConnected",
-            "REDFISH_MESSAGE_ARGS=%s", client_addr, NULL);
+        retcode = log_system_event("At-Scale-Debug is now connected",
+                                   "OpenBMC.0.1.AtScaleDebugConnected",
+                                   (const char*)client_addr);
         if (retcode < 0)
         {
             ASD_log(ASD_LogLevel_Error, ASD_LogStream_Daemon,
@@ -1336,10 +1777,9 @@ STATUS on_client_disconnect(asd_state* state)
                 "ASD is now disconnected");
 #endif
         // Log ASD connection event into the systems logs
-        retcode =
-            sd_journal_send("MESSAGE=At-Scale-Debug is now disconnected",
-                            "PRIORITY=%i", LOG_INFO, "REDFISH_MESSAGE_ID=%s",
-                            "OpenBMC.0.1.AtScaleDebugDisconnected", NULL);
+        retcode = log_system_event("At-Scale-Debug is now disconnected",
+                                   "OpenBMC.0.1.AtScaleDebugDisconnected",
+                                   NULL);
 
         if (retcode < 0)
         {
@@ -1358,9 +1798,9 @@ void on_connection_aborted(void)
     ASD_log(ASD_LogLevel_Error, ASD_LogStream_Daemon, ASD_LogOption_None,
             "ASD connection aborted");
 #endif
-    retcode = sd_journal_send("MESSAGE=At-Scale-Debug connection failed",
-                              "PRIORITY=%i", LOG_INFO, "REDFISH_MESSAGE_ID=%s",
-                              "OpenBMC.0.1.AtScaleDebugConnectionFailed", NULL);
+    retcode = log_system_event("At-Scale-Debug connection failed",
+                               "OpenBMC.0.1.AtScaleDebugConnectionFailed",
+                               NULL);
 
     if (retcode < 0)
     {

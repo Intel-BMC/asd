@@ -46,6 +46,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define IOCTL_TARGET_PROCESS_PIN_EVENT         6
 #define IOCTL_TARGET_SEND_REMOTE_LOG_MSG       7
 #define IOCTL_TARGET_GET_I2C_I3C_BUS_CONFIG    8
+#define IOCTL_TARGET_GET_PLATFORM_BUS_CONFIG   9
 
 typedef struct asd_target_events {
     target_fdarr_t fds;
@@ -62,6 +63,11 @@ typedef struct asd_target_remote_log {
     ASD_LogStream stream;
     const char* msg;
 } asd_target_remote_log;
+
+typedef struct asd_target_platform_config {
+    bus_options* busopt;
+    config* cfg;
+} asd_target_platform_config;
 
 STATUS asd_target_init(config* asd_cfg);
 STATUS asd_target_deinit(void);

@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "i2c_msg_builder.h"
 #include "i3c_handler.h"
 #include "jtag_handler.h"
+#include "ftdi_handler.h"
 #include "logging.h"
 #include "target_handler.h"
 #include "vprobe_handler.h"
@@ -85,12 +86,35 @@ typedef struct incoming_msg
     struct asd_message msg;
 } incoming_msg;
 
+typedef struct JTAG_Interface_Ops
+{
+    STATUS (*set_padding)(void* handler, JTAGPaddingTypes padding,
+                          unsigned int value);
+    STATUS (*tap_reset)(void* handler);
+    STATUS (*set_tap_state)(void* handler, enum jtag_states tap_state);
+    STATUS (*get_tap_state)(void* handler, enum jtag_states* tap_state);
+    STATUS (*shift)(void* handler, unsigned int number_of_bits,
+                    unsigned int input_bytes, unsigned char* input,
+                    unsigned int output_bytes, unsigned char* output,
+                    enum jtag_states end_tap_state);
+    STATUS (*wait_cycles)(void* handler, unsigned int number_of_cycles);
+    STATUS (*set_jtag_tck)(void* handler, unsigned int tck);
+} JTAG_Interface_Ops;
+
+typedef struct JTAG_Interface
+{
+    const JTAG_Interface_Ops* ops;
+    void* handler;
+} JTAG_Interface;
+
 typedef struct ASD_MSG
 {
     config* asd_cfg;
     struct incoming_msg in_msg;
     struct asd_message out_msg;
     JTAG_Handler* jtag_handler;
+    FTDI_Handler* ftdi_handler;
+    JTAG_Interface active_jtag;
     Target_Control_Handle* target_handler;
     bus_config* buscfg;
     I2C_Handler* i2c_handler;
@@ -101,6 +125,7 @@ typedef struct ASD_MSG
     LogFunctionPtr send_remote_logging_message;
     unsigned char prdy_timeout;
     JTAG_CHAIN_SELECT_MODE jtag_chain_mode;
+    scanChain active_scan_chain;
     char bmc_version[120];
     int bmc_version_size;
 } ASD_MSG;

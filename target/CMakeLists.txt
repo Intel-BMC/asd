@@ -43,14 +43,53 @@ if(${SPP_STUB})
     set(SPP_HANDLER "spp_handler_stub.c")
 endif(${SPP_STUB})
 
-if(NOT ${BUILD_UT})
-    add_library(asd_target STATIC asd_msg.c jtag_handler.c 
-            target_handler.c ${I2C_MSG_BUILDER} ${I2C_HANDLER}
-            ${I3C_HANDLER} gpio.c dbus_helper.c vprobe_handler.c
-            ${SPP_HANDLER} asd_target_api.c asd_server_interface.c)
-    target_link_libraries(asd_target -lm -lsystemd -lgpiod)
-endif(NOT ${BUILD_UT})
+# FTDI/USB-JTAG support requires libftdi1 in the recipe's DEPENDS and
+# -DFTDI_SUPPORT=ON in EXTRA_OECMAKE. Runtime selection remains controlled by
+# per-chain config. Set FTDI_JTAG_STUB to forward FTDI operations to the
+# platform JTAG driver instead of real FTDI hardware.
+#
+# Platforms whose recipe has not been updated with the libftdi1 DEPENDS yet
+# leave FTDI_SUPPORT unset (defaults to OFF): libftdi is never looked up and a
+# disabled handler is linked instead, so the build still succeeds and ASD
+# still starts, it just returns an error if an FTDI/USB-JTAG chain is used.
+option(FTDI_SUPPORT "Enable FTDI/USB-JTAG support (requires libftdi1)" OFF)
 
-if(${BUILD_UT})
+if(FTDI_SUPPORT)
+    pkg_check_modules(LIBFTDI REQUIRED libftdi1)
+    include_directories(${LIBFTDI_INCLUDE_DIRS})
+    set(FTDI_HANDLER "ftdi_handler.c")
+    if(FTDI_JTAG_STUB)
+        set(FTDI_HANDLER "ftdi_handler_jtag_stub.c")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DHAVE_FTDI_JTAG_STUB")
+    endif()
+    set(FTDI_SOURCES ${FTDI_HANDLER} "mpsse.c" "ftdi_gpio.c")
+    set(FTDI_LIBS ${LIBFTDI_LIBRARIES})
+else()
+    message(STATUS "FTDI_SUPPORT is OFF: building without libftdi")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DFTDI_DISABLED")
+    set(FTDI_SOURCES "ftdi_handler.c" "ftdi_gpio.c")
+    set(FTDI_LIBS "")
+endif()
+
+# DBUS_SUPPORT=OFF (top level option) links the dbus stub and drops
+# libsystemd.
+if(DBUS_SUPPORT)
+    set(DBUS_HELPER "dbus_helper.c")
+    set(DBUS_LIBS "-lsystemd")
+else()
+    set(DBUS_HELPER "dbus_helper_stub.c")
+    set(DBUS_LIBS "")
+endif()
+
+if(NOT BUILD_UT)
+    add_library(asd_target STATIC asd_msg.c jtag_handler.c
+            target_handler.c ${I2C_MSG_BUILDER} ${I2C_HANDLER}
+            ${I3C_HANDLER} gpio.c ${DBUS_HELPER} vprobe_handler.c
+            ${SPP_HANDLER} asd_target_api.c asd_server_interface.c
+            ${FTDI_SOURCES})
+    target_link_libraries(asd_target -lm ${DBUS_LIBS} -lgpiod ${FTDI_LIBS})
+endif(NOT BUILD_UT)
+
+if(BUILD_UT)
     add_subdirectory(tests)
 endif()

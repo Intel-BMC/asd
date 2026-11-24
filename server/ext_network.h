@@ -35,16 +35,30 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <time.h>
 
 #include "asd_common.h"
 
 #define UNUSED_SOCKET_FD (-1)
+
+// Socket timeouts applied by extnet_set_session_blocking() once a client is
+// authenticated. They bound how long a single blocking read/write on the
+// authenticated session may stall the event-loop thread on a slow link.
+// Both are set very large (24h) so a slow or high-latency link never drops
+// the session mid-message; they are kept as explicit settings so they can be
+// tightened later. 0 would mean no timeout at all.
+#define EXTNET_SESSION_RECV_TIMEOUT_SEC 86400
+#define EXTNET_SESSION_SEND_TIMEOUT_SEC 86400
 
 // External network connection data structure.
 typedef struct
 {
     int sockfd;        // File descriptor of socket
     void* p_hdlr_data; // handler private data pointer
+    bool b_handshake_complete;          // true once the transport handshake is
+                                        // done (always true for plain TCP)
+    struct timespec handshake_deadline; // monotonic deadline for completing the
+                                        // handshake (CLOCK_MONOTONIC)
 } extnet_conn_t;
 
 typedef enum
@@ -60,6 +74,9 @@ typedef struct
     STATUS (*on_accept)(void* net_state, extnet_conn_t* pconn);
     STATUS (*on_close_client)(extnet_conn_t* pconn);
     STATUS (*init_client)(extnet_conn_t* pconn);
+    // Advance a non-blocking transport handshake; may be called repeatedly from
+    // the event loop until pconn->b_handshake_complete becomes true.
+    STATUS (*process_handshake)(void* net_state, extnet_conn_t* pconn);
     int (*recv)(extnet_conn_t* pconn, void* pv_buf, size_t sz_len,
                 bool* b_data_pending);
     int (*send)(extnet_conn_t* pconn, void* pv_buf, size_t sz_len);
@@ -85,5 +102,6 @@ int extnet_recv(ExtNet* state, extnet_conn_t* pconn, void* pv_buf,
                 size_t sz_len, bool* b_data_pending);
 int extnet_send(ExtNet* state, extnet_conn_t* pconn, void* pv_buf,
                 size_t sz_len);
+STATUS extnet_set_session_blocking(ExtNet* state, extnet_conn_t* pconn);
 
 #endif // __EXT_NETWORK_H_

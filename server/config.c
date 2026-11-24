@@ -28,7 +28,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "config.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "logging.h"
 
@@ -40,6 +42,28 @@ STATUS set_config_defaults(config* config, const bus_options* opt, const timeout
     }
     config->jtag.mode = JTAG_DRIVER_MODE_SOFTWARE;
     config->jtag.chain_mode = JTAG_CHAIN_SELECT_MODE_SINGLE;
+    for (int i = 0; i < MAX_SCAN_CHAINS; i++)
+    {
+        // CLI-provided VID/PID/Channel/Divisor outrank defaults/dbus;
+        // don't reset a chain that command line params already configured.
+        if (config->buscfg.ftdi_chains[i].source == FTDI_CONFIG_SOURCE_APP_PARAM)
+        {
+            continue;
+        }
+        config->jtag.chains_type[i] = ASD_CHAIN_TYPE_JTAG;
+        config->buscfg.ftdi_chains[i].configured = false;
+        config->buscfg.ftdi_chains[i].vid = DEFAULT_VID;
+        config->buscfg.ftdi_chains[i].pid = DEFAULT_PID;
+        config->buscfg.ftdi_chains[i].channel = DEFAULT_INTERFACE;
+        config->buscfg.ftdi_chains[i].devices = DEFAULT_DEVICES;
+        config->buscfg.ftdi_chains[i].clock_divisor = DEFAULT_CLOCK_DIVISOR;
+        memset(config->buscfg.ftdi_chains[i].description, 0,
+               sizeof(config->buscfg.ftdi_chains[i].description));
+        snprintf((char*)config->buscfg.ftdi_chains[i].description,
+                 sizeof(config->buscfg.ftdi_chains[i].description), "%s",
+                 DEFAULT_DESCRIPTION);
+        config->buscfg.ftdi_chains[i].source = FTDI_CONFIG_SOURCE_NONE;
+    }
     config->remote_logging.logging_level = IPC_LogType_Off;
     config->remote_logging.logging_stream = 0;
     config->buscfg.enable_i2c = opt->enable_i2c;

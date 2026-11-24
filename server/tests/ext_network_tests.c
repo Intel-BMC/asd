@@ -26,6 +26,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <netinet/tcp.h>
 #include <setjmp.h>
@@ -37,6 +38,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <syslog.h>
 
 #include "../ext_network.h"
@@ -85,16 +87,24 @@ int fake_exttcp_send(extnet_conn_t* pconn, void* pv_buf, size_t sz_len)
     return FAKE_SEND_RESULT;
 }
 
+STATUS FAKE_PROCESS_HANDSHAKE_RESULT = ST_OK;
+STATUS fake_exttcp_process_handshake(void* net_state, extnet_conn_t* pconn)
+{
+    return FAKE_PROCESS_HANDSHAKE_RESULT;
+}
+
 extnet_hdlrs_t tcp_hdlrs = {
-    fake_exttcp_init,        fake_exttcp_on_accept, fake_exttcp_on_close_client,
-    fake_exttcp_init_client, fake_exttcp_recv,      fake_exttcp_send,
-    fake_exttcp_cleanup,
+    fake_exttcp_init,         fake_exttcp_on_accept,
+    fake_exttcp_on_close_client, fake_exttcp_init_client,
+    fake_exttcp_process_handshake, fake_exttcp_recv,
+    fake_exttcp_send,         fake_exttcp_cleanup,
 };
 
 extnet_hdlrs_t tls_hdlrs = {
-    fake_exttcp_init,        fake_exttcp_on_accept, fake_exttcp_on_close_client,
-    fake_exttcp_init_client, fake_exttcp_recv,      fake_exttcp_send,
-    fake_exttcp_cleanup,
+    fake_exttcp_init,         fake_exttcp_on_accept,
+    fake_exttcp_on_close_client, fake_exttcp_init_client,
+    fake_exttcp_process_handshake, fake_exttcp_recv,
+    fake_exttcp_send,         fake_exttcp_cleanup,
 };
 
 // static char temporary_log_buffer[512];
@@ -164,6 +174,10 @@ void expect_socket_create(int socket_result)
 int SETSOCKOPT_TCP_NODELAY_RESULT = 0;
 int SETSOCKOPT_SO_REUSEADDR_RESULT = 0;
 int SETSOCKOPT_SO_BINDTODEVICE_RESULT = 0;
+int SETSOCKOPT_SO_RCVTIMEO_RESULT = 0;
+int SETSOCKOPT_SO_SNDTIMEO_RESULT = 0;
+struct timeval SETSOCKOPT_SO_RCVTIMEO_VALUE;
+struct timeval SETSOCKOPT_SO_SNDTIMEO_VALUE;
 int __wrap_setsockopt(int sockfd, int level, int optname, const void* optval,
                       socklen_t optlen)
 {
@@ -178,6 +192,16 @@ int __wrap_setsockopt(int sockfd, int level, int optname, const void* optval,
         return SETSOCKOPT_SO_REUSEADDR_RESULT;
     else if (optname == SO_BINDTODEVICE)
         return SETSOCKOPT_SO_BINDTODEVICE_RESULT;
+    else if (optname == SO_RCVTIMEO)
+    {
+        SETSOCKOPT_SO_RCVTIMEO_VALUE = *(const struct timeval*)optval;
+        return SETSOCKOPT_SO_RCVTIMEO_RESULT;
+    }
+    else if (optname == SO_SNDTIMEO)
+    {
+        SETSOCKOPT_SO_SNDTIMEO_VALUE = *(const struct timeval*)optval;
+        return SETSOCKOPT_SO_SNDTIMEO_RESULT;
+    }
     else
         return 0;
 }
@@ -212,6 +236,61 @@ void expect_setsocketopt(int optname, int result, int expected_socket,
         expect_any(__wrap_setsockopt, optval);
         expect_value(__wrap_setsockopt, optlen, strlen(cp_bind_if));
     }
+    else if (optname == SO_RCVTIMEO || optname == SO_SNDTIMEO)
+    {
+        if (optname == SO_RCVTIMEO)
+            SETSOCKOPT_SO_RCVTIMEO_RESULT = result;
+        else
+            SETSOCKOPT_SO_SNDTIMEO_RESULT = result;
+        expect_value(__wrap_setsockopt, sockfd, expected_socket);
+        expect_value(__wrap_setsockopt, level, SOL_SOCKET);
+        expect_value(__wrap_setsockopt, optname, optname);
+        expect_any(__wrap_setsockopt, optval);
+        expect_value(__wrap_setsockopt, optlen, sizeof(struct timeval));
+    }
+}
+
+int FCNTL_GETFL_RESULT = 0;
+int FCNTL_SETFL_RESULT = 0;
+int __real_fcntl(int fd, int cmd, ...);
+int __wrap_fcntl(int fd, int cmd, ...)
+{
+    va_list args;
+    va_start(args, cmd);
+    // Only F_GETFL/F_SETFL are mocked; forward everything else (e.g. the gcov
+    // runtime's F_SETLKW file locking at exit) to the real fcntl.
+    if (cmd != F_GETFL && cmd != F_SETFL)
+    {
+        void* arg = va_arg(args, void*);
+        va_end(args);
+        return __real_fcntl(fd, cmd, arg);
+    }
+    check_expected(fd);
+    check_expected(cmd);
+    if (cmd == F_SETFL)
+    {
+        int flags = va_arg(args, int);
+        va_end(args);
+        check_expected(flags);
+        return FCNTL_SETFL_RESULT;
+    }
+    va_end(args);
+    return FCNTL_GETFL_RESULT;
+}
+
+void expect_fcntl_getfl(int result, int expected_fd)
+{
+    FCNTL_GETFL_RESULT = result;
+    expect_value(__wrap_fcntl, fd, expected_fd);
+    expect_value(__wrap_fcntl, cmd, F_GETFL);
+}
+
+void expect_fcntl_setfl(int result, int expected_fd, int expected_flags)
+{
+    FCNTL_SETFL_RESULT = result;
+    expect_value(__wrap_fcntl, fd, expected_fd);
+    expect_value(__wrap_fcntl, cmd, F_SETFL);
+    expect_value(__wrap_fcntl, flags, expected_flags);
 }
 
 int BIND_RESULT = 0;
@@ -732,6 +811,104 @@ void extnet_send_success_test(void** state)
     assert_int_equal(expected, extnet_send(&extnet, &connection, &data, len));
 }
 
+void extnet_set_session_blocking_invalid_params_test(void** state)
+{
+    (void)state;
+    ExtNet extnet;
+    extnet_conn_t connection;
+
+    connection.sockfd = 5;
+    assert_int_equal(ST_ERR, extnet_set_session_blocking(NULL, &connection));
+    assert_int_equal(ST_ERR, extnet_set_session_blocking(&extnet, NULL));
+    connection.sockfd = UNUSED_SOCKET_FD;
+    assert_int_equal(ST_ERR,
+                     extnet_set_session_blocking(&extnet, &connection));
+}
+
+void extnet_set_session_blocking_getfl_failure_test(void** state)
+{
+    (void)state;
+    ExtNet extnet;
+    extnet_conn_t connection;
+    connection.sockfd = 7;
+
+    expect_fcntl_getfl(-1, connection.sockfd);
+    assert_int_equal(ST_ERR,
+                     extnet_set_session_blocking(&extnet, &connection));
+}
+
+void extnet_set_session_blocking_setfl_failure_test(void** state)
+{
+    (void)state;
+    ExtNet extnet;
+    extnet_conn_t connection;
+    connection.sockfd = 7;
+
+    expect_fcntl_getfl(O_RDWR | O_NONBLOCK, connection.sockfd);
+    expect_fcntl_setfl(-1, connection.sockfd, O_RDWR);
+    assert_int_equal(ST_ERR,
+                     extnet_set_session_blocking(&extnet, &connection));
+}
+
+void extnet_set_session_blocking_rcvtimeo_failure_test(void** state)
+{
+    (void)state;
+    ExtNet extnet;
+    extnet_conn_t connection;
+    connection.sockfd = 7;
+
+    expect_fcntl_getfl(O_RDWR | O_NONBLOCK, connection.sockfd);
+    expect_fcntl_setfl(0, connection.sockfd, O_RDWR);
+    expect_setsocketopt(SO_RCVTIMEO, -1, connection.sockfd, NULL);
+    assert_int_equal(ST_ERR,
+                     extnet_set_session_blocking(&extnet, &connection));
+    SETSOCKOPT_SO_RCVTIMEO_RESULT = 0;
+}
+
+void extnet_set_session_blocking_sndtimeo_failure_test(void** state)
+{
+    (void)state;
+    ExtNet extnet;
+    extnet_conn_t connection;
+    connection.sockfd = 7;
+
+    expect_fcntl_getfl(O_RDWR | O_NONBLOCK, connection.sockfd);
+    expect_fcntl_setfl(0, connection.sockfd, O_RDWR);
+    expect_setsocketopt(SO_RCVTIMEO, 0, connection.sockfd, NULL);
+    expect_setsocketopt(SO_SNDTIMEO, -1, connection.sockfd, NULL);
+    assert_int_equal(ST_ERR,
+                     extnet_set_session_blocking(&extnet, &connection));
+    SETSOCKOPT_SO_SNDTIMEO_RESULT = 0;
+}
+
+void extnet_set_session_blocking_success_test(void** state)
+{
+    (void)state;
+    ExtNet extnet;
+    extnet_conn_t connection;
+    connection.sockfd = 7;
+
+    memset(&SETSOCKOPT_SO_RCVTIMEO_VALUE, 0,
+           sizeof(SETSOCKOPT_SO_RCVTIMEO_VALUE));
+    memset(&SETSOCKOPT_SO_SNDTIMEO_VALUE, 0,
+           sizeof(SETSOCKOPT_SO_SNDTIMEO_VALUE));
+
+    // O_NONBLOCK must be cleared while preserving the other status flags.
+    expect_fcntl_getfl(O_RDWR | O_NONBLOCK, connection.sockfd);
+    expect_fcntl_setfl(0, connection.sockfd, O_RDWR);
+    expect_setsocketopt(SO_RCVTIMEO, 0, connection.sockfd, NULL);
+    expect_setsocketopt(SO_SNDTIMEO, 0, connection.sockfd, NULL);
+    assert_int_equal(ST_OK,
+                     extnet_set_session_blocking(&extnet, &connection));
+
+    assert_int_equal(EXTNET_SESSION_RECV_TIMEOUT_SEC,
+                     SETSOCKOPT_SO_RCVTIMEO_VALUE.tv_sec);
+    assert_int_equal(0, SETSOCKOPT_SO_RCVTIMEO_VALUE.tv_usec);
+    assert_int_equal(EXTNET_SESSION_SEND_TIMEOUT_SEC,
+                     SETSOCKOPT_SO_SNDTIMEO_VALUE.tv_sec);
+    assert_int_equal(0, SETSOCKOPT_SO_SNDTIMEO_VALUE.tv_usec);
+}
+
 int main()
 {
     const struct CMUnitTest tests[] = {
@@ -770,6 +947,12 @@ int main()
         cmocka_unit_test(extnet_recv_success_test),
         cmocka_unit_test(extnet_send_invalid_params_test),
         cmocka_unit_test(extnet_send_success_test),
+        cmocka_unit_test(extnet_set_session_blocking_invalid_params_test),
+        cmocka_unit_test(extnet_set_session_blocking_getfl_failure_test),
+        cmocka_unit_test(extnet_set_session_blocking_setfl_failure_test),
+        cmocka_unit_test(extnet_set_session_blocking_rcvtimeo_failure_test),
+        cmocka_unit_test(extnet_set_session_blocking_sndtimeo_failure_test),
+        cmocka_unit_test(extnet_set_session_blocking_success_test),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

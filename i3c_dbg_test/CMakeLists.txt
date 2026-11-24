@@ -16,18 +16,18 @@ endif()
 link_directories (${SAFEC_LIBRARY_DIRS})
 set(SPP_HANDLER "${ASD_DIR}/target/spp_handler.c" "${ASD_DIR}/target/i3c_debug_handler.c")
 
-if(NOT ${BUILD_UT})
+if(NOT BUILD_UT)
     add_executable(i3c_dbg_test i3c_dbg_test.c
             ${ASD_DIR}/server/logging.c
             ${ASD_DIR}/target/jtag_handler.c
             ${SPP_HANDLER})
     target_link_libraries(i3c_dbg_test -lm ${SAFEC_LIBRARIES})
     install (TARGETS i3c_dbg_test DESTINATION bin)
-endif(NOT ${BUILD_UT})
+endif(NOT BUILD_UT)
 
 add_subdirectory(debug_over_i3c)
 
-if(${BUILD_UT})
+if(BUILD_UT)
     add_subdirectory(tests)
-endif(${BUILD_UT})
+endif(BUILD_UT)
 

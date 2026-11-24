@@ -559,6 +559,21 @@ int __wrap_extnet_send(ExtNet* state, extnet_conn_t* pconn, void* pv_buf,
     return EXTNET_SEND_RESULT;
 }
 
+STATUS EXTNET_SET_SESSION_BLOCKING_RESULT = ST_OK;
+STATUS __wrap_extnet_set_session_blocking(ExtNet* state, extnet_conn_t* pconn)
+{
+    check_expected_ptr(state);
+    check_expected_ptr(pconn);
+    return EXTNET_SET_SESSION_BLOCKING_RESULT;
+}
+
+void expect_extnet_set_session_blocking(STATUS result, extnet_conn_t* conn)
+{
+    expect_any(__wrap_extnet_set_session_blocking, state);
+    expect_value(__wrap_extnet_set_session_blocking, pconn, conn);
+    EXTNET_SET_SESSION_BLOCKING_RESULT = result;
+}
+
 STATUS FAKE_AUTH_INIT_RESULT = ST_OK;
 STATUS __wrap_auth_init(auth_hdlr_type_t e_type, void* p_hdlr_data)
 {
@@ -699,12 +714,13 @@ void expect_on_client_connect(STATUS result)
     expect_getpeername(0);
     INET_NTOP_RESULT = NULL;
 
-    // asd_api_target_ioctl(IOCTL_TARGET_GET_I2C_I3C_BUS_CONFIG)
-    expect_asd_api_target_ioctl_at(IOCTL_TARGET_GET_I2C_I3C_BUS_CONFIG,
+    // asd_api_target_ioctl(IOCTL_TARGET_GET_PLATFORM_BUS_CONFIG) reads both
+    // i2c/i3c bus options and FTDI chain config in a single dbus round trip.
+    expect_asd_api_target_ioctl_at(IOCTL_TARGET_GET_PLATFORM_BUS_CONFIG,
                                    result, 0);
     ASD_API_TARGET_IOCTL_INDEX = 0;
 
-    // Bus config ioctl failure is non-fatal (proceeds with JTAG-only),
+    // ioctl failure is non-fatal (proceeds with JTAG-only, no FTDI chains),
     // so set_config_defaults is always called.
     if (result == ST_OK)
     {
@@ -918,6 +934,148 @@ void process_command_line_set_i2c_test(void** state)
     assert_true(process_command_line(3, (char**)&argv, &args));
     assert_int_equal(args.busopt.enable_i2c, true);
     assert_int_equal(args.busopt.bus, 4);
+}
+
+void process_command_line_ftdi_chain_override_test(void** state)
+{
+    (void)state;
+    asd_args args;
+    memset(&main_state, 0, sizeof(main_state));
+    optind = 1;
+    char* argv[] = {"blah",
+                    "--ftdi-buses=desc=FS1:channel=2:pid=6011:vid=0x0403:chain=1"};
+
+    assert_true(process_command_line(2, (char**)&argv, &args));
+    assert_int_equal(main_state.config.jtag.chains_type[1], ASD_CHAIN_TYPE_FTDI);
+    assert_int_equal(main_state.config.buscfg.ftdi_chains[1].configured, true);
+    assert_int_equal(main_state.config.buscfg.ftdi_chains[1].vid, 0x0403);
+    assert_int_equal(main_state.config.buscfg.ftdi_chains[1].pid, 0x6011);
+    assert_int_equal(main_state.config.buscfg.ftdi_chains[1].channel, 2);
+    assert_string_equal((char*)main_state.config.buscfg.ftdi_chains[1].description,
+                        "FS1");
+}
+
+void process_command_line_pin_override_test(void** state)
+{
+    (void)state;
+    asd_args args;
+    memset(&main_state, 0, sizeof(main_state));
+    optind = 1;
+    char* argv[] = {"blah",
+                    "--pin=POWER_BTN,name=POWER_OUT,type=GPIOD,active_low=1",
+                    "--pin=BMC_CPU_PWRGD,type=PIN_GPIOD,edge=BOTH",
+                    "--pin=POWER_BTN,direction=GPIO_DIRECTION_HIGH"};
+
+    assert_true(process_command_line(4, (char**)&argv, &args));
+    assert_string_equal(main_state.config.pins[0].pin, "POWER_BTN");
+    assert_string_equal(main_state.config.pins[0].name, "POWER_OUT");
+    assert_string_equal(main_state.config.pins[0].type, "PIN_GPIOD");
+    assert_string_equal(main_state.config.pins[0].direction,
+                        "GPIO_DIRECTION_HIGH");
+    assert_int_equal(main_state.config.pins[0].active_low,
+                     ASD_PIN_ACTIVE_LOW_TRUE);
+    assert_string_equal(main_state.config.pins[1].pin, "BMC_CPU_PWRGD");
+    assert_string_equal(main_state.config.pins[1].type, "PIN_GPIOD");
+    assert_string_equal(main_state.config.pins[1].edge, "GPIO_EDGE_BOTH");
+    assert_string_equal(main_state.config.pins[1].name, "");
+    assert_string_equal(main_state.config.pins[2].pin, "");
+}
+
+void process_command_line_pin_override_invalid_test(void** state)
+{
+    (void)state;
+    asd_args args;
+    memset(&main_state, 0, sizeof(main_state));
+    optind = 1;
+    char* argv[] = {"blah", "--pin=POWER_BTN,bogus=1"};
+
+    assert_false(process_command_line(2, (char**)&argv, &args));
+    assert_string_equal(main_state.config.pins[0].pin, "");
+}
+
+void process_command_line_chain_select_delay_test(void** state)
+{
+    (void)state;
+    asd_args args;
+    memset(&main_state, 0, sizeof(main_state));
+    optind = 1;
+    char* argv[] = {"blah", "--chain-select-delay=250"};
+
+    assert_true(process_command_line(2, (char**)&argv, &args));
+    assert_true(main_state.config.chain_select_delay.set);
+    assert_int_equal(main_state.config.chain_select_delay.us, 250);
+}
+
+void process_command_line_ftdi_bus_divisor_test(void** state)
+{
+    (void)state;
+    asd_args args;
+    memset(&main_state, 0, sizeof(main_state));
+    optind = 1;
+    char* argv[] = {"blah",
+                    "--ftdi-buses=chain=0:vid=0x0403:pid=0x6011:channel=2:desc=FS1:div=10,"
+                    "vid=0x0403:pid=0x6010:channel=1:div=12"};
+
+    assert_true(process_command_line(2, (char**)&argv, &args));
+    assert_int_equal(main_state.config.buscfg.ftdi_chains[0].clock_divisor, 10);
+    assert_string_equal((char*)main_state.config.buscfg.ftdi_chains[0].description,
+                        "FS1");
+    // The entry without chain= takes the chain after the previous entry.
+    assert_int_equal(main_state.config.buscfg.ftdi_chains[1].clock_divisor, 12);
+    assert_int_equal(main_state.config.buscfg.ftdi_chains[1].pid, 0x6010);
+    assert_string_equal((char*)main_state.config.buscfg.ftdi_chains[1].description,
+                        DEFAULT_DESCRIPTION);
+
+    memset(&main_state, 0, sizeof(main_state));
+    optind = 1;
+    char* argv_bad[] = {"blah",
+                        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1:div=0"};
+    assert_false(process_command_line(2, (char**)&argv_bad, &args));
+}
+
+void process_command_line_ftdi_bus_invalid_test(void** state)
+{
+    (void)state;
+    asd_args args;
+    const char* bad[] = {
+        // Old positional form: fields must be key=value.
+        "--ftdi-buses=0:0x0403:0x6010:1",
+        "--ftdi-buses=0x0403:0x6010:1:FS0:DIV=4",
+        // Missing a required key.
+        "--ftdi-buses=vid=0x0403:pid=0x6010",
+        // Unknown, repeated, empty and uppercase keys.
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1:freq=1000",
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1:channel=2",
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1:desc=",
+        "--ftdi-buses=VID=0x0403:pid=0x6010:channel=1",
+        // Values must parse completely and be in range.
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=0x1",
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=5",
+        "--ftdi-buses=vid=0x10000:pid=0x6010:channel=1",
+        "--ftdi-buses=vid=-1:pid=0x6010:channel=1",
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1:div=4x",
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1:desc=0123456789abcdefghij",
+        // chain out of range, repeated, or more entries than chains.
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1:chain=2",
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1,"
+        "vid=0x0403:pid=0x6010:channel=2:chain=0",
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1,"
+        "vid=0x0403:pid=0x6010:channel=2,vid=0x0403:pid=0x6010:channel=3",
+        // Empty entries and fields.
+        "--ftdi-buses=vid=0x0403:pid=0x6010:channel=1,",
+        "--ftdi-buses=vid=0x0403::pid=0x6010:channel=1",
+    };
+
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+    {
+        memset(&main_state, 0, sizeof(main_state));
+        optind = 1;
+        char* argv[] = {"blah", (char*)bad[i]};
+        assert_false(process_command_line(2, (char**)&argv, &args));
+        // A rejected argument must not leave any chain half-configured.
+        assert_false(main_state.config.buscfg.ftdi_chains[0].configured);
+        assert_false(main_state.config.buscfg.ftdi_chains[1].configured);
+    }
 }
 
 static void process_command_line_log_level_test(void** state)
@@ -1350,7 +1508,8 @@ void process_all_client_messages_success_test(void** state)
     fds[0].revents = POLLIN;
     fds[1].fd = fd[1];
     fds[1].revents = POLLIN;
-    extnet_conn_t fake_conn;
+    extnet_conn_t fake_conn = {0};
+    fake_conn.b_handshake_complete = true;
 
     expect_process_all_client_messages(fd, 2, &fake_conn, ST_OK);
 
@@ -1369,7 +1528,8 @@ void process_all_client_messages_failure_test(void** state)
     fds[0].revents = POLLIN;
     fds[1].fd = fd1;
     fds[1].revents = POLLIN;
-    extnet_conn_t fake_conn;
+    extnet_conn_t fake_conn = {0};
+    fake_conn.b_handshake_complete = true;
 
     expect_any(__wrap_session_close_expired_unauth, state);
 
@@ -1419,7 +1579,8 @@ void process_client_message_session_get_data_pending_failure_test(void** state)
 void process_client_message_asd_api_target_ioctl_failure_test(void** state)
 {
     (void)state;
-    extnet_conn_t conn;
+    extnet_conn_t conn = {0};
+    conn.b_handshake_complete = true;
     int expected_fd = 45;
     asd_state sdk;
     struct pollfd fd = {0};
@@ -1442,7 +1603,8 @@ void process_client_message_asd_api_target_ioctl_failure_test(void** state)
 void process_client_message_session_set_data_pending_failure_test(void** state)
 {
     (void)state;
-    extnet_conn_t conn;
+    extnet_conn_t conn = {0};
+    conn.b_handshake_complete = true;
     int expected_fd = 45;
     asd_state sdk;
     struct pollfd fd = {0};
@@ -1462,7 +1624,8 @@ void process_client_message_session_set_data_pending_failure_test(void** state)
 void process_client_message_success_test(void** state)
 {
     (void)state;
-    extnet_conn_t conn;
+    extnet_conn_t conn = {0};
+    conn.b_handshake_complete = true;
     int expected_fd = 45;
     asd_state sdk;
     struct pollfd fd = {0};
@@ -1565,6 +1728,22 @@ void ensure_client_authenticated_session_auth_complete_failure_test(
     assert_int_equal(ST_ERR, ensure_client_authenticated(&asd, &connection));
 }
 
+void ensure_client_authenticated_set_session_blocking_failure_test(
+    void** state)
+{
+    (void)state;
+    asd_state asd = {0};
+    extnet_conn_t connection;
+
+    expect_session_already_authenticated(ST_ERR);
+    expect_auth_client_handshake(ST_OK);
+    expect_session_auth_complete(ST_OK);
+    expect_extnet_set_session_blocking(ST_ERR, &connection);
+    expect_session_close(ST_OK);
+
+    assert_int_equal(ST_ERR, ensure_client_authenticated(&asd, &connection));
+}
+
 void ensure_client_authenticated_connect_failure_test(void** state)
 {
     (void)state;
@@ -1574,6 +1753,7 @@ void ensure_client_authenticated_connect_failure_test(void** state)
     expect_session_already_authenticated(ST_ERR);
     expect_auth_client_handshake(ST_OK);
     expect_session_auth_complete(ST_OK);
+    expect_extnet_set_session_blocking(ST_OK, &connection);
     expect_on_client_connect(ST_ERR);
     expect_on_client_disconnect(ST_ERR);
     expect_session_close(ST_OK);
@@ -1590,6 +1770,7 @@ void ensure_client_authenticated_success_test(void** state)
     expect_session_already_authenticated(ST_ERR);
     expect_auth_client_handshake(ST_OK);
     expect_session_auth_complete(ST_OK);
+    expect_extnet_set_session_blocking(ST_OK, &connection);
     expect_on_client_connect(ST_OK);
 
     assert_int_equal(ST_OK, ensure_client_authenticated(&asd, &connection));
@@ -1615,7 +1796,7 @@ void on_client_connect_set_config_defaults_failure_test(void** state)
     INET_NTOP_RESULT = NULL;
 
     expect_value(__wrap_asd_api_target_ioctl, cmd,
-                 IOCTL_TARGET_GET_I2C_I3C_BUS_CONFIG);
+                 IOCTL_TARGET_GET_PLATFORM_BUS_CONFIG);
     ASD_API_TARGET_IOCTL_RESULTS[0] = ST_OK;
     ASD_API_TARGET_IOCTL_INDEX = 0;
 
@@ -1635,7 +1816,7 @@ void on_client_connect_asd_api_target_init_failure_test(void** state)
     INET_NTOP_RESULT = NULL;
 
     expect_value(__wrap_asd_api_target_ioctl, cmd,
-                 IOCTL_TARGET_GET_I2C_I3C_BUS_CONFIG);
+                 IOCTL_TARGET_GET_PLATFORM_BUS_CONFIG);
     ASD_API_TARGET_IOCTL_RESULTS[0] = ST_OK;
     ASD_API_TARGET_IOCTL_INDEX = 0;
 
@@ -1656,7 +1837,7 @@ void on_client_connect_success_test(void** state)
     INET_NTOP_RESULT = NULL;
 
     expect_value(__wrap_asd_api_target_ioctl, cmd,
-                 IOCTL_TARGET_GET_I2C_I3C_BUS_CONFIG);
+                 IOCTL_TARGET_GET_PLATFORM_BUS_CONFIG);
     ASD_API_TARGET_IOCTL_RESULTS[0] = ST_OK;
     ASD_API_TARGET_IOCTL_INDEX = 0;
 
@@ -1731,6 +1912,12 @@ int main()
         cmocka_unit_test(process_command_line_log_level_test),
         cmocka_unit_test(process_command_line_log_streams_test),
         cmocka_unit_test(process_command_line_unknown_arg_test),
+        cmocka_unit_test(process_command_line_pin_override_test),
+        cmocka_unit_test(process_command_line_pin_override_invalid_test),
+        cmocka_unit_test(process_command_line_chain_select_delay_test),
+        cmocka_unit_test(process_command_line_ftdi_chain_override_test),
+        cmocka_unit_test(process_command_line_ftdi_bus_divisor_test),
+        cmocka_unit_test(process_command_line_ftdi_bus_invalid_test),
         cmocka_unit_test(
             init_asd_state_handles_set_config_defaults_failure_test),
         cmocka_unit_test(init_asd_state_handles_extnet_init_failure_test),
@@ -1788,6 +1975,8 @@ int main()
             ensure_client_authenticated_auth_client_handshake_failure_test),
         cmocka_unit_test(
             ensure_client_authenticated_session_auth_complete_failure_test),
+        cmocka_unit_test(
+            ensure_client_authenticated_set_session_blocking_failure_test),
         cmocka_unit_test(ensure_client_authenticated_connect_failure_test),
         cmocka_unit_test(ensure_client_authenticated_success_test),
         cmocka_unit_test(on_client_connect_invalid_params_test),

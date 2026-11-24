@@ -40,8 +40,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "logging.h"
 
 extnet_hdlrs_t tcp_hdlrs = {
-    exttcp_init, exttcp_on_accept, exttcp_on_close_client, exttcp_init_client,
-    exttcp_recv, exttcp_send,      exttcp_cleanup,
+    exttcp_init,       exttcp_on_accept,        exttcp_on_close_client,
+    exttcp_init_client, exttcp_process_handshake, exttcp_recv,
+    exttcp_send,       exttcp_cleanup,
 };
 
 /** @brief Initialize TCP
@@ -73,7 +74,25 @@ void exttcp_cleanup(void)
 STATUS exttcp_on_accept(void* net_state, extnet_conn_t* pconn)
 {
     (void)net_state;
-    (void)pconn;
+    if (pconn)
+    {
+        // Plain TCP has no transport handshake.
+        pconn->b_handshake_complete = true;
+    }
+    return ST_OK;
+}
+
+/** @brief No-op handshake step for plain TCP.
+ *
+ *  Plain TCP has no transport handshake, so this simply marks the connection
+ *  complete. Present so the handler vtable slot is valid.
+ */
+STATUS exttcp_process_handshake(void* net_state, extnet_conn_t* pconn)
+{
+    (void)net_state;
+    if (!pconn)
+        return ST_ERR;
+    pconn->b_handshake_complete = true;
     return ST_OK;
 }
 

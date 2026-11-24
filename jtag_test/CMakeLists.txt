@@ -20,14 +20,14 @@ if(${APB_FREQ})
     add_definitions( -DAPB_FREQ=${APB_FREQ} )
 endif(${APB_FREQ})
 
-if(NOT ${BUILD_UT})
+if(NOT BUILD_UT)
     add_executable(jtag_test jtag_test.c
     ${ASD_DIR}/server/logging.c
     ${ASD_DIR}/target/jtag_handler.c)
     target_link_libraries(jtag_test -lm ${SAFEC_LIBRARIES})
     install (TARGETS jtag_test DESTINATION bin)
-endif(NOT ${BUILD_UT})
+endif(NOT BUILD_UT)
 
-if(${BUILD_UT})
+if(BUILD_UT)
     add_subdirectory(tests)
-endif(${BUILD_UT})
+endif(BUILD_UT)

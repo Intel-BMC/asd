@@ -45,10 +45,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <sys/socket.h>
 #include <syslog.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #include "asd_common.h"
 #include "ext_network.h"
 #include "logging.h"
+
+// Total wall-time budget for a single TLS handshake. A handshaking peer that
+// does not finish within this many seconds is dropped (slow-handshake DoS).
+#define TLS_HANDSHAKE_TIMEOUT_SEC 10
 
 static struct
 {
@@ -56,8 +61,9 @@ static struct
 } sg_data;
 
 extnet_hdlrs_t tls_hdlrs = {
-    exttls_init, exttls_on_accept, exttls_on_close_client, exttls_init_client,
-    exttls_recv, exttls_send,      exttls_cleanup,
+    exttls_init,       exttls_on_accept,        exttls_on_close_client,
+    exttls_init_client, exttls_process_handshake, exttls_recv,
+    exttls_send,       exttls_cleanup,
 };
 
 static SSL_CTX* init_ssl_context(const char* cp_certfile,
@@ -221,7 +227,6 @@ static SSL_CTX* init_ssl_context(const char* cp_certfile,
 STATUS exttls_on_accept(void* net_state, extnet_conn_t* pconn)
 {
     STATUS st_ret = ST_OK;
-    struct timeval timeout;
     char ca_errstr[256];
 
     if (!net_state || !pconn)
@@ -238,6 +243,23 @@ STATUS exttls_on_accept(void* net_state, extnet_conn_t* pconn)
         st_ret = ST_ERR;
     }
     else
+    {
+        // Put the socket in non-blocking mode so the handshake can be driven
+        // incrementally from the event loop instead of blocking the single
+        // server thread inside SSL_accept() (slow-handshake DoS).
+        int flags = fcntl(pconn->sockfd, F_GETFL, 0);
+        if (flags == -1 ||
+            fcntl(pconn->sockfd, F_SETFL, flags | O_NONBLOCK) == -1)
+        {
+            ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network,
+                    ASD_LogOption_None,
+                    "Failed to set non-blocking mode on fd %d: errno %d",
+                    pconn->sockfd, errno);
+            st_ret = ST_ERR;
+        }
+    }
+
+    if (st_ret == ST_OK)
     {
         pconn->p_hdlr_data = SSL_new(sg_data.ssl_ctx);
         if (!pconn->p_hdlr_data)
@@ -256,85 +278,110 @@ STATUS exttls_on_accept(void* net_state, extnet_conn_t* pconn)
         {
             ERR_error_string_n(ERR_get_error(), ca_errstr, sizeof(ca_errstr));
             ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network,
-                    ASD_LogOption_None, "SSL_accept() errno %d: %s", errno,
-                    ca_errstr);
-            st_ret = ST_ERR;
-        }
-    }
-    if (st_ret == ST_OK)
-    {
-        /* Set timeout on the SSL_Connect to prevent connecting
-         * without negotiating the SSL and hanging the listener */
-        timeout.tv_sec = 3;
-        timeout.tv_usec = 0;
-        if (setsockopt(pconn->sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                       sizeof(timeout)) != 0)
-        {
-            ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network,
-                    ASD_LogOption_None,
-                    "setsockopt(SO_RCVTIMEO) failed errno: %d", errno);
-            st_ret = ST_ERR;
-        }
-        // Negotiate the SSL connection
-        else if (SSL_accept((SSL*)pconn->p_hdlr_data) != 1)
-        {
-            if (EWOULDBLOCK == errno)
-            {
-                snprintf(ca_errstr, sizeof(ca_errstr),
-                         "Timeout waiting for the connecting client to "
-                         "initiate the SSL handshake!");
-            }
-            else
-            {
-                ERR_error_string_n(ERR_get_error(), ca_errstr,
-                                   sizeof(ca_errstr));
-            }
-            ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network,
-                    ASD_LogOption_None, "SSL_accept() errno %d: %s", errno,
+                    ASD_LogOption_None, "SSL_set_fd() errno %d: %s", errno,
                     ca_errstr);
             SSL_free((SSL*)pconn->p_hdlr_data);
             pconn->p_hdlr_data = NULL;
-            extnet_close_client(net_state, pconn);
             st_ret = ST_ERR;
-        }
-        else
-        {
-            // Valid/Successful SSL new client connection,
-            // get client cert for logging purposes only
-            X509* cert = SSL_get_peer_certificate((SSL*)pconn->p_hdlr_data);
-            if (cert == NULL)
-            {
-                ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network,
-                        ASD_LogOption_None, "No client certificate\n");
-            }
-            else
-            {
-                char data[256];
-
-                X509_NAME_oneline(X509_get_subject_name(cert), data,
-                                  sizeof(data));
-#ifdef ENABLE_DEBUG_LOGGING
-                ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Network,
-                        ASD_LogOption_None, "Client certificate subject: %s\n",
-                        data);
-#endif
-                X509_NAME_oneline(X509_get_issuer_name(cert), data,
-                                  sizeof(data));
-#ifdef ENABLE_DEBUG_LOGGING
-                ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Network,
-                        ASD_LogOption_None, "Client certificate issuer: %s\n",
-                        data);
-#endif
-                X509_free(cert);
-            }
-#ifdef ENABLE_DEBUG_LOGGING
-            ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Network,
-                    ASD_LogOption_None, "Accepted client fd %d", pconn->sockfd);
-#endif
         }
     }
 
+    if (st_ret == ST_OK)
+    {
+        // Arm the total-handshake deadline. The first SSL_accept() is deferred
+        // to exttls_process_handshake(), invoked from the poll loop when the
+        // client's ClientHello arrives.
+        pconn->b_handshake_complete = false;
+        clock_gettime(CLOCK_MONOTONIC, &pconn->handshake_deadline);
+        pconn->handshake_deadline.tv_sec += TLS_HANDSHAKE_TIMEOUT_SEC;
+    }
+
     return st_ret;
+}
+
+/** @brief Log the peer certificate (debug only; ASD does not require one). */
+static void exttls_log_peer_certificate(SSL* ssl, int sockfd)
+{
+    (void)sockfd;
+    X509* cert = SSL_get_peer_certificate(ssl);
+    if (cert == NULL)
+    {
+        ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network, ASD_LogOption_None,
+                "No client certificate\n");
+    }
+    else
+    {
+        char data[256];
+
+        X509_NAME_oneline(X509_get_subject_name(cert), data, sizeof(data));
+#ifdef ENABLE_DEBUG_LOGGING
+        ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Network, ASD_LogOption_None,
+                "Client certificate subject: %s\n", data);
+#endif
+        X509_NAME_oneline(X509_get_issuer_name(cert), data, sizeof(data));
+#ifdef ENABLE_DEBUG_LOGGING
+        ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Network, ASD_LogOption_None,
+                "Client certificate issuer: %s\n", data);
+#endif
+        X509_free(cert);
+    }
+#ifdef ENABLE_DEBUG_LOGGING
+    ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Network, ASD_LogOption_None,
+            "Accepted client fd %d", sockfd);
+#endif
+}
+
+/** @brief Advance the non-blocking TLS handshake.
+ *
+ *  Called from the event loop whenever a handshaking socket is readable.
+ *  Enforces a monotonic total-handshake deadline so a slow peer cannot occupy
+ *  the connection indefinitely.
+ *
+ *  @param [in] net_state Pointer to the network state.
+ *  @param [in,out] pconn Connection whose handshake is in progress.
+ *  @return ST_OK if the handshake completed or is still pending;
+ *          ST_ERR if it failed or the deadline expired (caller closes it).
+ */
+STATUS exttls_process_handshake(void* net_state, extnet_conn_t* pconn)
+{
+    char ca_errstr[256];
+    struct timespec now;
+    int ret;
+    int ssl_err;
+
+    if (!net_state || !pconn || !pconn->p_hdlr_data)
+        return ST_ERR;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec > pconn->handshake_deadline.tv_sec ||
+        (now.tv_sec == pconn->handshake_deadline.tv_sec &&
+         now.tv_nsec >= pconn->handshake_deadline.tv_nsec))
+    {
+        ASD_log(ASD_LogLevel_Warning, ASD_LogStream_Network, ASD_LogOption_None,
+                "TLS handshake deadline exceeded for fd %d", pconn->sockfd);
+        return ST_ERR;
+    }
+
+    ret = SSL_accept((SSL*)pconn->p_hdlr_data);
+    if (ret == 1)
+    {
+        pconn->b_handshake_complete = true;
+        exttls_log_peer_certificate((SSL*)pconn->p_hdlr_data, pconn->sockfd);
+        return ST_OK;
+    }
+
+    ssl_err = SSL_get_error((SSL*)pconn->p_hdlr_data, ret);
+    if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE)
+    {
+        // Handshake not finished; retry on a later poll wakeup.
+        return ST_OK;
+    }
+
+    ERR_error_string_n(ERR_get_error(), ca_errstr, sizeof(ca_errstr));
+    ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network, ASD_LogOption_None,
+            "SSL_accept() failed on fd %d: ssl_err %d: %s", pconn->sockfd,
+            ssl_err, ca_errstr);
+    return ST_ERR;
 }
 
 /** @brief Initialize client connection

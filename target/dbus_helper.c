@@ -45,6 +45,38 @@ STATUS dbus_call_set_property_async(const Dbus_Handle* state,
                                     const char* method, const char* argument);
 bool callb;
 
+bool dbus_is_enabled(void)
+{
+    return true;
+}
+
+STATUS dbus_connect(Dbus_Handle* state)
+{
+    if (state == NULL)
+        return ST_ERR;
+
+    int retcode = sd_bus_open_system(&state->bus);
+    if (retcode < 0)
+    {
+        ASD_log(ASD_LogLevel_Error, stream, option,
+                "sd_bus_open_system failed: %d", retcode);
+        state->bus = NULL;
+        return ST_ERR;
+    }
+
+    state->fd = sd_bus_get_fd(state->bus);
+    if (state->fd < 0)
+    {
+        ASD_log(ASD_LogLevel_Error, stream, option, "sd_bus_get_fd failed: %d",
+                state->fd);
+        sd_bus_flush_close_unrefp(&state->bus);
+        state->bus = NULL;
+        state->fd = -1;
+        return ST_ERR;
+    }
+    return ST_OK;
+}
+
 Dbus_Handle* dbus_helper()
 {
     Dbus_Handle* state = (Dbus_Handle*)malloc(sizeof(Dbus_Handle));
@@ -800,8 +832,8 @@ STATUS dbus_get_asd_interface_paths(const Dbus_Handle* state,
     return result;
 }
 
-STATUS dbus_get_platform_bus_config(const Dbus_Handle* state,
-                                    bus_options* busopt)
+STATUS dbus_get_i2c_i3c_bus_config(const Dbus_Handle* state,
+                                   bus_options* busopt)
 {
     STATUS status = ST_OK;
     static char path[MAX_PLATFORM_PATH_SIZE] = {0};
@@ -979,6 +1011,163 @@ STATUS dbus_get_platform_bus_config(const Dbus_Handle* state,
     }
     sd_bus_error_free(&error);
     return status;
+}
+
+// Example entity-manager JSON producing the FTDIConfig{N} dbus interfaces
+// read below. "Chain" (not the FTDIConfig suffix) selects the scan chain
+// slot that VID/PID/Channel/Divisor/Description are applied to:
+// {
+//     "Name": "ASD",
+//     "Type": "ASD",
+//     "FTDIConfig0": {
+//         "Chain": 0,
+//         "VID": 1027,
+//         "PID": 24592,
+//         "Channel": 1,
+//         "Divisor": 4,
+//         "Description": "FS0"
+// }
+
+static STATUS dbus_get_platform_ftdi_config(const Dbus_Handle* state,
+                                            config* cfg)
+{
+    STATUS status = ST_OK;
+    static char path[MAX_PLATFORM_PATH_SIZE] = {0};
+    char interface[MAX_PLATFORM_PATH_SIZE] = {0};
+    unsigned int chain = 0;
+    uint32_t vid = 0;
+    uint32_t pid = 0;
+    uint32_t channel = 0;
+    uint32_t clock_divisor = 0;
+    char* description_str = NULL;
+    int retcode = 0;
+    sd_bus_error error = SD_BUS_ERROR_NULL;
+
+    if ((state == NULL) || (cfg == NULL))
+    {
+        return ST_ERR;
+    }
+
+    if (path[0] == '\0')
+    {
+        status = dbus_get_path(state, ASD_CONFIG_PATH, path);
+    }
+
+    if (status != ST_OK)
+    {
+        ASD_log(ASD_LogLevel_Error, stream, option,
+                "Failed to dbus_get_path: %d", status);
+        return status;
+    }
+
+    // Read FTDI VID/PID/Channel/Divisor/Description from FTDIConfig
+    // entries inside the ASD object exposed by entity-manager, one entry
+    // per scan chain.
+    for (int i = 0; i < MAX_SCAN_CHAINS; i++)
+    {
+        sprintf_s(interface, MAX_PLATFORM_PATH_SIZE, "%s.%s%d", ASD_CONFIG_PATH,
+                  "FTDIConfig", i);
+
+        retcode = sd_bus_get_property_trivial(
+            state->bus, ENTITY_MANAGER_SERVICE, path, interface, "Chain",
+            &error, 'u', &chain);
+        if (retcode < 0)
+        {
+            ASD_log(ASD_LogLevel_Debug, stream, option,
+                    "sd_bus_get_property_trivial can't be found or read %d",
+                    retcode);
+            sd_bus_error_free(&error);
+            error = (sd_bus_error)SD_BUS_ERROR_NULL;
+            break;
+        }
+
+        if (chain >= MAX_SCAN_CHAINS)
+        {
+            ASD_log(ASD_LogLevel_Error, stream, option,
+                    "Invalid FTDI chain index %u from dbus config", chain);
+            sd_bus_error_free(&error);
+            error = (sd_bus_error)SD_BUS_ERROR_NULL;
+            continue;
+        }
+
+        // CLI-provided VID/PID/Channel/Divisor/Description outrank dbus config.
+        if (cfg->buscfg.ftdi_chains[chain].source == FTDI_CONFIG_SOURCE_APP_PARAM)
+        {
+            sd_bus_error_free(&error);
+            error = (sd_bus_error)SD_BUS_ERROR_NULL;
+            continue;
+        }
+
+        retcode = sd_bus_get_property_trivial(
+            state->bus, ENTITY_MANAGER_SERVICE, path, interface, "VID",
+            &error, 'u', &vid);
+        if (retcode >= 0)
+            retcode = sd_bus_get_property_trivial(
+                state->bus, ENTITY_MANAGER_SERVICE, path, interface, "PID",
+                &error, 'u', &pid);
+        if (retcode >= 0)
+            retcode = sd_bus_get_property_trivial(
+                state->bus, ENTITY_MANAGER_SERVICE, path, interface, "Channel",
+                &error, 'u', &channel);
+        if (retcode >= 0)
+            retcode = sd_bus_get_property_trivial(
+                state->bus, ENTITY_MANAGER_SERVICE, path, interface,
+                "Divisor", &error, 'u', &clock_divisor);
+        if (retcode >= 0)
+            retcode = sd_bus_get_property_string(
+                state->bus, ENTITY_MANAGER_SERVICE, path, interface,
+                "Description", &error, &description_str);
+
+        if (retcode < 0)
+        {
+            ASD_log(ASD_LogLevel_Error, stream, option,
+                    "Failed to read FTDI dbus config for chain %u: %d", chain,
+                    retcode);
+            free(description_str);
+            description_str = NULL;
+            sd_bus_error_free(&error);
+            error = (sd_bus_error)SD_BUS_ERROR_NULL;
+            continue;
+        }
+
+        cfg->buscfg.ftdi_chains[chain].vid = (uint16_t)vid;
+        cfg->buscfg.ftdi_chains[chain].pid = (uint16_t)pid;
+        cfg->buscfg.ftdi_chains[chain].channel = (uint8_t)channel;
+        cfg->buscfg.ftdi_chains[chain].clock_divisor = clock_divisor;
+        if (description_str != NULL)
+        {
+            snprintf((char*)cfg->buscfg.ftdi_chains[chain].description,
+                     sizeof(cfg->buscfg.ftdi_chains[chain].description), "%s",
+                     description_str);
+        }
+        cfg->buscfg.ftdi_chains[chain].configured = true;
+        cfg->buscfg.ftdi_chains[chain].source = FTDI_CONFIG_SOURCE_DBUS;
+        cfg->jtag.chains_type[chain] = ASD_CHAIN_TYPE_FTDI;
+
+        ASD_log(ASD_LogLevel_Debug, stream, option,
+                "FTDI dbus config chain %u: VID=0x%04x PID=0x%04x Channel=%u "
+                "Divisor=%u Description=%s",
+                chain, vid, pid, channel, clock_divisor,
+                cfg->buscfg.ftdi_chains[chain].description);
+
+        free(description_str);
+        description_str = NULL;
+        sd_bus_error_free(&error);
+        error = (sd_bus_error)SD_BUS_ERROR_NULL;
+    }
+
+    sd_bus_error_free(&error);
+    return status;
+}
+
+// Single dbus round trip: reads i2c/i3c/i3c_dbg bus options and FTDI scan
+// chain config over the same already-open connection.
+STATUS dbus_get_platform_bus_config(const Dbus_Handle* state,
+                                    bus_options* busopt, config* cfg)
+{
+    STATUS bus_status = dbus_get_i2c_i3c_bus_config(state, busopt);
+    STATUS ftdi_status = dbus_get_platform_ftdi_config(state, cfg);
+    return (bus_status != ST_OK) ? bus_status : ftdi_status;
 }
 
 STATUS dbus_read_i3c_ownership(const Dbus_Handle* state, I3c_Ownership* owner)

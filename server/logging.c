@@ -97,9 +97,9 @@ void ASD_log(ASD_LogLevel level, ASD_LogStream stream, ASD_LogOption options,
         {
             if (WriteToSyslog)
             {
-                vsnprintf(&log_buffer[LOG_TIMESTAMP_LENGTH -1],
-                          sizeof(log_buffer) - LOG_TIMESTAMP_LENGTH, format,
-                          args);
+                size_t ts_len = strlen(log_buffer);
+                vsnprintf(&log_buffer[ts_len],
+                          sizeof(log_buffer) - ts_len, format, args);
                 syslog(LOG_USER, "%s ", log_buffer);
             }
             else
@@ -111,10 +111,11 @@ void ASD_log(ASD_LogLevel level, ASD_LogStream stream, ASD_LogOption options,
         }
         if (remoteLog)
         {
+            size_t ts_len = strlen(log_buffer);
             va_list args_copy;
             va_copy(args_copy, args);
-            vsnprintf(&log_buffer[LOG_TIMESTAMP_LENGTH -1],
-                      CALLBACK_LOG_MESSAGE_LENGTH - LOG_TIMESTAMP_LENGTH,
+            vsnprintf(&log_buffer[ts_len],
+                      CALLBACK_LOG_MESSAGE_LENGTH - ts_len,
                       format, args_copy);
             va_end(args_copy);
             loggingCallback(level, stream, log_buffer);
@@ -170,9 +171,9 @@ void ASD_log_buffer(ASD_LogLevel level, ASD_LogStream stream,
     if (!local_log && !remoteLog)
         return;
 
-    // Combine the timestamp and log message
+    // Combine the timestamp and log message.
     if (ASD_get_timestamp(line_buffer))
-        line = &line_buffer[LOG_TIMESTAMP_LENGTH-1];
+        line = &line_buffer[strlen(line_buffer)];
 
     /*  0         1         2         3         4         5         6
      *  0123456789012345678901234567890123456789012345678901234567890123456789
@@ -482,6 +483,13 @@ bool strtostreams(char* input, ASD_LogStream* output)
                     if (cmp == 0)
                     {
                         *output |= ASD_LogStream_SPP;
+                        result = true;
+                        break;
+                    }
+                    strcmp_s(temp, STRTOSTREAMMAX, "mpsse", &cmp);
+                    if (cmp == 0)
+                    {
+                        *output |= ASD_LogStream_MPSSE;
                         result = true;
                         break;
                     }

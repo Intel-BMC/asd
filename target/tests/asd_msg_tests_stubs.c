@@ -19,6 +19,108 @@
 #include "asd_server_interface.h"
 #include "../i2c_handler.h"
 
+STATUS FTDI_SELECT_RESULT = ST_OK;
+unsigned int FTDI_WAIT_CALLS = 0;
+
+FTDI_Handler* FTDIHandler(void)
+{
+    FTDI_Handler* handler = malloc(sizeof(*handler));
+    if (handler != NULL)
+    {
+        memset(handler, 0, sizeof(*handler));
+        handler->active_chain = &handler->chains[0];
+    }
+    return handler;
+}
+
+STATUS FTDI_initialize(FTDI_Handler* state, const ftdi_chain_config* chains,
+                       const ASD_CHAIN_TYPE* chain_types)
+{
+    (void)state;
+    (void)chains;
+    (void)chain_types;
+    return ST_OK;
+}
+
+STATUS FTDI_deinitialize(FTDI_Handler* state)
+{
+    (void)state;
+    return ST_OK;
+}
+
+STATUS FTDI_resolve_config(config* cfg)
+{
+    (void)cfg;
+    return ST_OK;
+}
+
+STATUS FTDI_set_active_chain(FTDI_Handler* state, scanChain chain)
+{
+    if (FTDI_SELECT_RESULT != ST_OK)
+        return FTDI_SELECT_RESULT;
+    state->active_chain = &state->chains[chain];
+    return ST_OK;
+}
+
+STATUS FTDI_set_padding(FTDI_Handler* state, JTAGPaddingTypes padding,
+                        unsigned int value)
+{
+    (void)state;
+    (void)padding;
+    (void)value;
+    return ST_OK;
+}
+
+STATUS FTDI_tap_reset(FTDI_Handler* state)
+{
+    (void)state;
+    return ST_OK;
+}
+
+STATUS FTDI_set_tap_state(FTDI_Handler* state, enum tapState_t tap_state)
+{
+    (void)state;
+    (void)tap_state;
+    return ST_OK;
+}
+
+STATUS FTDI_get_tap_state(FTDI_Handler* state, enum jtag_states* tap_state)
+{
+    (void)state;
+    *tap_state = jtag_rti;
+    return ST_OK;
+}
+
+STATUS FTDI_shift(FTDI_Handler* state, unsigned int number_of_bits,
+                  unsigned int input_bytes, unsigned char* input,
+                  unsigned int output_bytes, unsigned char* output,
+                  enum tapState_t end_tap_state)
+{
+    (void)state;
+    (void)number_of_bits;
+    (void)input_bytes;
+    (void)input;
+    (void)output_bytes;
+    (void)output;
+    (void)end_tap_state;
+    return ST_OK;
+}
+
+STATUS FTDI_wait_cycles(FTDI_Handler* state, unsigned int number_of_cycles)
+{
+    (void)state;
+    (void)number_of_cycles;
+    FTDI_WAIT_CALLS++;
+    return ST_OK;
+}
+
+STATUS FTDI_set_jtag_tck(FTDI_Handler* state, unsigned int tck)
+{
+    (void)state;
+    (void)tck;
+    return ST_OK;
+}
+
 /* Handler constructors - return malloc'd dummies so asd_msg_free can free them */
 I3C_Handler* I3CHandler(bus_config* config)
 {
@@ -175,6 +277,12 @@ STATUS spp_bus_get_device_map(SPP_Handler* state, uint32_t* device_mask)
     return ST_OK;
 }
 
+STATUS spp_bus_pid(SPP_Handler* state, uint64_t device_pids[MAX_SPP_BUS_DEVICES])
+{
+    (void)state; (void)device_pids;
+    return ST_OK;
+}
+
 /* Target SPP functions */
 STATUS target_get_spp_fds(Target_Control_Handle* state, struct pollfd* fds,
                           int* num_fds)
@@ -197,13 +305,15 @@ bool check_spp_prdy_event(ASD_EVENT event, ASD_EVENT_DATA event_data)
 
 STATUS on_power_event(Target_Control_Handle* state, ASD_EVENT* event)
 {
-    (void)state; (void)event;
+    (void)state;
+    *event = ASD_EVENT_NONE;
     return ST_OK;
 }
 
 STATUS on_power2_event(Target_Control_Handle* state, ASD_EVENT* event)
 {
-    (void)state; (void)event;
+    (void)state;
+    *event = ASD_EVENT_NONE;
     return ST_OK;
 }
 

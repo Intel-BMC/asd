@@ -43,6 +43,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "asd_common.h"
 #include "gpio.h"
 #include "logging.h"
+#include "ftdi_gpio.h"
+#include "platform_local_config.h"
 
 #define JTAG_CLOCK_CYCLE_MILLISECONDS 1000
 #define LOG2TIME_SHIFT_MAX 30 // Max safe left-shift for signed int (1 << 31 is UB)
@@ -101,6 +103,9 @@ STATUS platform_init(Target_Control_Handle* state);
 
 static const ASD_LogStream stream = ASD_LogStream_Pins;
 static const ASD_LogOption option = ASD_LogOption_None;
+
+// Command line overrides, applied on top of dbus/local config.
+static const config* app_config = NULL;
 
 #ifdef GPIO_SYSFS_SUPPORT_DEPRECATED
 static STATUS read_gpio_pin(Target_Control_Handle* state, int gpio_index, int* value)
@@ -255,6 +260,96 @@ static STATUS write_dbus_reset(Target_Control_Handle* state, int gpio_index, int
     return result;
 }
 
+static bool pin_string_to_enum(const char* str, const char* (*enum_strings)[],
+                               int arr_size, int* val)
+{
+    int index = -1;
+    string_to_enum((char*)str, enum_strings, arr_size, &index);
+    if (index < 0)
+        return false;
+    *val = index;
+    return true;
+}
+
+// Apply one local/command line pin setting. Unknown pin ids or values are
+// reported and skipped, leaving the current setting untouched.
+static STATUS apply_pin_config(Target_Control_Handle* state,
+                               const asd_pin_config* cfg)
+{
+    int index = -1;
+    int value = 0;
+    Target_Control_GPIO* gpio = NULL;
+
+    string_to_enum((char*)cfg->pin, &TARGET_CONTROL_GPIO_STRINGS, NUM_GPIOS,
+                   &index);
+    if (index < 0)
+    {
+        ASD_log(ASD_LogLevel_Error, stream, option, "Unknown pin '%s'",
+                cfg->pin);
+        return ST_ERR;
+    }
+    gpio = &state->gpios[index];
+
+    if (cfg->name[0] != '\0')
+    {
+        if (strcpy_s(gpio->name, sizeof(gpio->name), cfg->name))
+        {
+            ASD_log(ASD_LogLevel_Error, stream, option,
+                    "Invalid PinName for %s", cfg->pin);
+            return ST_ERR;
+        }
+    }
+    if (cfg->type[0] != '\0')
+    {
+        if (!pin_string_to_enum(cfg->type, &PIN_TYPE_STRINGS,
+                                sizeof(PIN_TYPE_STRINGS) / sizeof(char*),
+                                &value))
+        {
+            ASD_log(ASD_LogLevel_Error, stream, option,
+                    "Invalid PinType '%s' for %s", cfg->type, cfg->pin);
+            return ST_ERR;
+        }
+        gpio->type = (Pin_Type)value;
+    }
+    if (cfg->direction[0] != '\0')
+    {
+        if (!pin_string_to_enum(cfg->direction, &GPIO_DIRECTION_STRINGS,
+                                sizeof(GPIO_DIRECTION_STRINGS) / sizeof(char*),
+                                &value))
+        {
+            ASD_log(ASD_LogLevel_Error, stream, option,
+                    "Invalid PinDirection '%s' for %s", cfg->direction,
+                    cfg->pin);
+            return ST_ERR;
+        }
+        gpio->direction = (GPIO_DIRECTION)value;
+    }
+    if (cfg->edge[0] != '\0')
+    {
+        if (!pin_string_to_enum(cfg->edge, &GPIO_EDGE_STRINGS,
+                                sizeof(GPIO_EDGE_STRINGS) / sizeof(char*),
+                                &value))
+        {
+            ASD_log(ASD_LogLevel_Error, stream, option,
+                    "Invalid PinEdge '%s' for %s", cfg->edge, cfg->pin);
+            return ST_ERR;
+        }
+        gpio->edge = (GPIO_EDGE)value;
+    }
+    if (cfg->active_low != ASD_PIN_ACTIVE_LOW_UNSET)
+        gpio->active_low = (cfg->active_low == ASD_PIN_ACTIVE_LOW_TRUE);
+
+    ASD_log(ASD_LogLevel_Info, stream, option,
+            "%s: name=%s type=%s active_low=%d", cfg->pin, gpio->name,
+            PIN_TYPE_STRINGS[gpio->type], gpio->active_low);
+    return ST_OK;
+}
+
+void target_set_app_config(const config* cfg)
+{
+    app_config = cfg;
+}
+
 Target_Control_Handle* TargetHandler()
 {
     Target_Control_Handle* state =
@@ -274,6 +369,9 @@ Target_Control_Handle* TargetHandler()
 
     state->initialized = false;
     state->chain_select_delay_us = 0;
+
+    // FTDI GPIO initialization
+    state->ftdi_handler = NULL;
 
     explicit_bzero(&state->gpios, sizeof(state->gpios));
 
@@ -326,7 +424,6 @@ Target_Control_Handle* TargetHandler()
     state->gpios[BMC_CPU_PWRGD].direction = GPIO_DIRECTION_IN;
     state->gpios[BMC_CPU_PWRGD].edge = GPIO_EDGE_BOTH;
     state->gpios[BMC_CPU_PWRGD].type = PIN_DBUS;
-    state->gpios[BMC_CPU_PWRGD].read = read_dbus_pwrgood_pin;
     state->gpios[BMC_CPU_PWRGD].handler = on_power_event;
 
     strcpy_s(state->gpios[BMC_PLTRST_B].name,
@@ -367,7 +464,6 @@ Target_Control_Handle* TargetHandler()
     state->gpios[POWER_BTN].edge = GPIO_EDGE_NONE;
     state->gpios[POWER_BTN].active_low = true;
     state->gpios[POWER_BTN].type = PIN_DBUS;
-    state->gpios[POWER_BTN].write = write_dbus_power_button;
 
     strcpy_s(state->gpios[RESET_BTN].name,
              sizeof(state->gpios[RESET_BTN].name), "RESET_BTN");
@@ -375,7 +471,6 @@ Target_Control_Handle* TargetHandler()
     state->gpios[RESET_BTN].edge = GPIO_EDGE_NONE;
     state->gpios[RESET_BTN].active_low = true;
     state->gpios[RESET_BTN].type = PIN_DBUS;
-    state->gpios[RESET_BTN].write = write_dbus_reset;
 
     // BMC_PWRGD2 pin mapping is platform dependent. Please check
     // At-scale-debug Software Guide to confirm the right connection
@@ -395,7 +490,49 @@ Target_Control_Handle* TargetHandler()
     state->gpios[BMC_PWRGD3].edge = GPIO_EDGE_BOTH;
     state->gpios[BMC_PWRGD3].handler = on_power3_event;
 
+    // Config layers, each one overriding the previous:
+    // 1. defaults above, 2. dbus ASD object, 3. platform_local_config.h,
+    // 4. command line.
     platform_init(state);
+
+    for (int i = 0; PLATFORM_LOCAL_PINS[i].pin[0] != '\0'; i++)
+    {
+        apply_pin_config(state, &PLATFORM_LOCAL_PINS[i]);
+    }
+#ifdef PLATFORM_LOCAL_CHAIN_SELECT_DELAY_US
+    state->chain_select_delay_us = PLATFORM_LOCAL_CHAIN_SELECT_DELAY_US;
+#endif
+
+    if (app_config != NULL)
+    {
+        for (int i = 0; i < NUM_GPIOS; i++)
+        {
+            if (app_config->pins[i].pin[0] != '\0')
+                apply_pin_config(state, &app_config->pins[i]);
+        }
+        if (app_config->chain_select_delay.set)
+            state->chain_select_delay_us = app_config->chain_select_delay.us;
+    }
+
+    if (state->chain_select_delay_us > 0)
+    {
+        ASD_log(ASD_LogLevel_Info, stream, option,
+                "ChainSelectDelayUs set to %u", state->chain_select_delay_us);
+    }
+
+    if (!dbus_is_enabled())
+    {
+        for (int i = 0; i < NUM_GPIOS; i++)
+        {
+            if (state->gpios[i].type == PIN_DBUS)
+            {
+                ASD_log(ASD_LogLevel_Info, stream, option,
+                        "built without dbus, %s uses gpio line %s",
+                        TARGET_CONTROL_GPIO_STRINGS[i], state->gpios[i].name);
+                state->gpios[i].type = PIN_GPIOD;
+            }
+        }
+    }
 
     /*******************************************************************************
         Initialize Read and Write handlers based on pin type
@@ -420,6 +557,14 @@ Target_Control_Handle* TargetHandler()
                     state->gpios[i].write = (TargetWriteFunctionPtr) write_gpiod_pin;
                 break;
 
+            case PIN_DBUS:
+                if (i == BMC_CPU_PWRGD && state->gpios[i].read == NULL)
+                    state->gpios[i].read = read_dbus_pwrgood_pin;
+                if (i == POWER_BTN && state->gpios[i].write == NULL)
+                    state->gpios[i].write = write_dbus_power_button;
+                if (i == RESET_BTN && state->gpios[i].write == NULL)
+                    state->gpios[i].write = write_dbus_reset;
+                // fall through
              default:
                 if (state->gpios[i].read == NULL)
                     state->gpios[i].read = (TargetReadFunctionPtr) read_pin_none;
@@ -526,71 +671,58 @@ STATUS platform_override_gpio(const Dbus_Handle* dbus, char* interface,
     return result;
 }
 
+// Config layer 2: entity-manager ASD object over dbus.
 STATUS platform_init(Target_Control_Handle* state)
 {
     STATUS result = ST_ERR;
-    Dbus_Handle* dbus = dbus_helper();
+    Dbus_Handle* dbus = NULL;
     char interfaces[NUM_GPIOS][MAX_PLATFORM_PATH_SIZE];
 
+    if (!dbus_is_enabled())
+    {
+        return ST_OK;
+    }
+
+    dbus = dbus_helper();
     // Read configuration from dbus
     if (dbus)
     {
         // Connect to the system bus
-        int retcode = sd_bus_open_system(&dbus->bus);
-        if (retcode >= 0)
+        if (dbus_connect(dbus) == ST_OK)
         {
-            dbus->fd = sd_bus_get_fd(dbus->bus);
-            if (dbus->fd < 0)
+            // get interface paths
+            explicit_bzero(interfaces, sizeof(interfaces));
+            dbus_get_asd_interface_paths(dbus, TARGET_CONTROL_GPIO_STRINGS,
+                                         interfaces, NUM_GPIOS);
+            for (int i = 0; i < NUM_GPIOS; i++)
             {
-#ifdef ENABLE_DEBUG_LOGGING
-                ASD_log(ASD_LogLevel_Error, stream, option,
-                        "sd_bus_get_fd failed: %d", retcode);
-#endif
-                result = ST_ERR;
-            }
-            else
-            {
-                // get interface paths
-                explicit_bzero(interfaces, sizeof(interfaces));
-                dbus_get_asd_interface_paths(dbus, TARGET_CONTROL_GPIO_STRINGS,
-                                             interfaces, NUM_GPIOS);
-                for (int i = 0; i < NUM_GPIOS; i++)
+                if (strnlen_s(interfaces[i], MAX_PLATFORM_PATH_SIZE) != 0)
                 {
-                    if (strnlen_s(interfaces[i], MAX_PLATFORM_PATH_SIZE) != 0)
-                    {
-                        ASD_log(ASD_LogLevel_Info, stream, option,
-                                "interface[%d]: %s - %s", i,
-                                TARGET_CONTROL_GPIO_STRINGS[i], interfaces[i]);
-                        // Override Target_Control_GPIO settings for pin using
-                        // entity mnager ASD settings.
-                        platform_override_gpio(dbus, interfaces[i],
-                                               &state->gpios[i]);
-                    }
-                }
-#ifdef ENABLE_DEBUG_LOGGING
-                ASD_log_buffer(ASD_LogLevel_Debug, stream, option,
-                               (char*)&state->gpios, sizeof(state->gpios),
-                               "JSON");
-#endif
-                // Read chain select delay from entity manager
-                uint32_t delay_val = 0;
-                if (dbus_get_chain_select_delay(dbus, &delay_val) == ST_OK)
-                {
-                    state->chain_select_delay_us = delay_val;
                     ASD_log(ASD_LogLevel_Info, stream, option,
-                            "ChainSelectDelayUs set to %u",
-                            state->chain_select_delay_us);
+                            "interface[%d]: %s - %s", i,
+                            TARGET_CONTROL_GPIO_STRINGS[i], interfaces[i]);
+                    // Override Target_Control_GPIO settings for pin using
+                    // entity mnager ASD settings.
+                    platform_override_gpio(dbus, interfaces[i],
+                                           &state->gpios[i]);
                 }
             }
-            dbus_deinitialize(dbus);
-        }
-        else
-        {
 #ifdef ENABLE_DEBUG_LOGGING
-            ASD_log(ASD_LogLevel_Error, stream, option,
-                    "sd_bus_open_system failed: %d", retcode);
+            ASD_log_buffer(ASD_LogLevel_Debug, stream, option,
+                           (char*)&state->gpios, sizeof(state->gpios),
+                           "JSON");
 #endif
-            result = ST_ERR;
+            // Read chain select delay from entity manager
+            uint32_t delay_val = 0;
+            if (dbus_get_chain_select_delay(dbus, &delay_val) == ST_OK)
+            {
+                state->chain_select_delay_us = delay_val;
+                ASD_log(ASD_LogLevel_Info, stream, option,
+                        "ChainSelectDelayUs set to %u",
+                        state->chain_select_delay_us);
+            }
+            result = ST_OK;
+            dbus_deinitialize(dbus);
         }
         free(dbus);
     }
@@ -658,7 +790,8 @@ STATUS target_initialize(Target_Control_Handle* state, bool xdp_fail_enable)
 STATUS initialize_gpios(Target_Control_Handle* state)
 {
     STATUS result = ST_OK;
-    STATUS status = ST_ERR;
+    int requested = 0;
+    int configured = 0;
     int i;
 
     for (i = 0; i < NUM_GPIOS; i++)
@@ -666,6 +799,7 @@ STATUS initialize_gpios(Target_Control_Handle* state)
 #ifdef GPIO_SYSFS_SUPPORT_DEPRECATED
         if (state->gpios[i].type == PIN_GPIO)
         {
+            requested++;
             result = initialize_gpio(&state->gpios[i]);
             if (result != ST_OK)
             {
@@ -677,30 +811,41 @@ STATUS initialize_gpios(Target_Control_Handle* state)
             result = gpio_get_value(state->gpios[i].fd, &dummy);
             if (result != ST_OK)
                 continue;
-            status = ST_OK;
+            configured++;
         }
         else
 #endif
             if (state->gpios[i].type == PIN_GPIOD)
         {
+            requested++;
             result = initialize_gpiod(&state->gpios[i]);
             if (result != ST_OK)
             {
                 state->gpios[i].type = PIN_NONE;
                 continue;
             }
-            status = ST_OK;
+            configured++;
         }
     }
 
-    // If at least one PIN has been successfully configured
-    if (status == ST_OK)
+    if (requested == 0)
+    {
         ASD_log(ASD_LogLevel_Info, stream, option,
-                "GPIOs initialized successfully");
-    else
+                "No GPIO lines requested; continuing without target pins");
+        return ST_OK;
+    }
+
+    if (configured == 0)
+    {
         ASD_log(ASD_LogLevel_Error, stream, option,
-                "GPIOs initialization failed");
-    return status;
+                "None of the %d requested GPIO lines could be configured",
+                requested);
+        return ST_ERR;
+    }
+
+    ASD_log(ASD_LogLevel_Info, stream, option,
+            "GPIOs initialized: %d of %d requested", configured, requested);
+    return ST_OK;
 }
 
 #ifdef GPIO_SYSFS_SUPPORT_DEPRECATED
@@ -1086,6 +1231,8 @@ STATUS target_deinitialize(Target_Control_Handle* state)
         state->dbus = NULL;
     }
 
+    ftdi_gpio_deinit(state);
+
     return deinitialize_gpios(state);
 }
 
@@ -1147,6 +1294,7 @@ STATUS target_event(Target_Control_Handle* state, struct pollfd poll_fd,
                     ASD_EVENT* event, ASD_EVENT_DATA * event_data)
 {
     STATUS result = ST_ERR;
+    int ftdi_poll_fd = ftdi_gpio_get_poll_fd(state);
     int i, rv = 0;
     size_t ret;
     uint16_t auto_cmd_size = 0;
@@ -1202,6 +1350,11 @@ STATUS target_event(Target_Control_Handle* state, struct pollfd poll_fd,
 #endif
         result = dbus_process_event(state->dbus, event);
     }
+    else if (ftdi_poll_fd >= 0 && ftdi_poll_fd == poll_fd.fd &&
+             (poll_fd.revents & POLLIN))
+    {
+        result = ftdi_gpio_poll(state, event);
+    }
     else if ((poll_fd.revents & (POLLIN | POLLPRI))
 #ifdef GPIO_SYSFS_SUPPORT_DEPRECATED
              || ((poll_fd.revents & POLL_GPIO) == POLL_GPIO)
@@ -1243,6 +1396,11 @@ STATUS on_power_event(Target_Control_Handle* state, ASD_EVENT* event)
     int value;
 
     Target_Control_GPIO gpio = state->gpios[BMC_CPU_PWRGD];
+    if (gpio.type == PIN_NONE)
+    {
+        *event = ASD_EVENT_NONE;
+        return ST_OK;
+    }
     result = gpio.read(state, BMC_CPU_PWRGD, &value);
     if (result != ST_OK)
     {
@@ -1373,6 +1531,11 @@ STATUS on_power2_event(Target_Control_Handle* state, ASD_EVENT* event)
     int value;
 
     Target_Control_GPIO gpio = state->gpios[BMC_PWRGD2];
+    if (gpio.type == PIN_NONE)
+    {
+        *event = ASD_EVENT_NONE;
+        return ST_OK;
+    }
     result = gpio.read(state, BMC_PWRGD2, &value);
     if (result != ST_OK)
     {
@@ -1402,6 +1565,11 @@ STATUS on_power3_event(Target_Control_Handle* state, ASD_EVENT* event)
     int value;
 
     Target_Control_GPIO gpio = state->gpios[BMC_PWRGD3];
+    if (gpio.type == PIN_NONE)
+    {
+        *event = ASD_EVENT_NONE;
+        return ST_OK;
+    }
     result = gpio.read(state, BMC_PWRGD3, &value);
     if (result != ST_OK)
     {
@@ -1862,6 +2030,14 @@ STATUS target_get_fds(Target_Control_Handle* state, target_fdarr_t* fds,
         }
     }
 
+    int ftdi_poll_fd = ftdi_gpio_get_poll_fd(state);
+    if (ftdi_poll_fd >= 0)
+    {
+        (*fds)[index].fd = ftdi_poll_fd;
+        (*fds)[index].events = POLLIN;
+        index++;
+    }
+
     *num_fds = index;
 
     return ST_OK;
@@ -1941,60 +2117,176 @@ STATUS target_wait_sync(Target_Control_Handle* state, const uint16_t timeout,
     return result;
 }
 
-STATUS target_get_i2c_i3c_config(bus_options* busopt)
+// Config layer 3 for buses: a non-empty PLATFORM_LOCAL_BUSES replaces the
+// dbus bus list. Same layout as the dbus BusConfig reader: i2c/i3c in
+// [0, MAX_IxC_BUSES), i3c_dbg after MAX_IxC_BUSES.
+static void target_get_local_bus_config(bus_options* busopt)
 {
-    STATUS result = ST_ERR;
+    int j = 0;
+    int k = 0;
 
-    if (busopt == NULL)
-        return ST_ERR;
-
-    Dbus_Handle* dbus = dbus_helper();
-    if (dbus)
-    {
-        // Connect to the system bus
-        int retcode = sd_bus_open_system(&dbus->bus);
-        if (retcode >= 0)
-        {
-            dbus->fd = sd_bus_get_fd(dbus->bus);
-            if (dbus->fd < 0)
-            {
-                ASD_log(ASD_LogLevel_Error, stream, option,
-                        "sd_bus_get_fd failed");
-            }
-            else
-            {
-                result = dbus_get_platform_bus_config(dbus, busopt);
-                if (result != ST_OK)
-                {
-                    ASD_log(ASD_LogLevel_Error, stream, option,
-                            "dbus_get_platform_bus_config failed");
-                }
-            }
-            dbus_deinitialize(dbus);
-        }
-        free(dbus);
-    }
-    else
-    {
-        ASD_log(ASD_LogLevel_Error, stream, option,
-                "failed to get dbus handle");
-    }
-
-#ifdef PLATFORM_IxC_LOCAL_CONFIG
     ASD_log(ASD_LogLevel_Info, stream, option,
-            "Using local(override) i2c/i3c bus configuration");
+            "Using platform_local_config.h bus configuration");
 
     busopt->enable_i2c = false;
     busopt->enable_i3c = false;
     busopt->enable_spp = false;
-
-
     for (int i = 0; i < MAX_IxC_BUSES + MAX_SPP_BUSES; i++)
     {
         busopt->bus_config_type[i] = BUS_CONFIG_NOT_ALLOWED;
         busopt->bus_config_map[i] = 0;
     }
+
+    for (int i = 0; PLATFORM_LOCAL_BUSES[i].type != BUS_CONFIG_NOT_ALLOWED;
+         i++)
+    {
+        const platform_local_bus* entry = &PLATFORM_LOCAL_BUSES[i];
+        bool first = !busopt->enable_i2c && !busopt->enable_i3c &&
+                     !busopt->enable_spp;
+
+        if (entry->type == BUS_CONFIG_I2C || entry->type == BUS_CONFIG_I3C)
+        {
+            if (j >= MAX_IxC_BUSES)
+                continue;
+            busopt->bus_config_map[j] = entry->bus;
+            busopt->bus_config_type[j++] = entry->type;
+            if (entry->type == BUS_CONFIG_I2C)
+                busopt->enable_i2c = true;
+            else
+                busopt->enable_i3c = true;
+        }
+        else if (entry->type == BUS_CONFIG_SPP ||
+                 entry->type == BUS_CONFIG_I3C_DBG)
+        {
+            if (k >= MAX_SPP_BUSES)
+                continue;
+            busopt->bus_config_map[MAX_IxC_BUSES + k] = entry->bus;
+            busopt->bus_config_type[MAX_IxC_BUSES + k++] = BUS_CONFIG_SPP;
+            busopt->enable_spp = true;
+        }
+        else
+        {
+            continue;
+        }
+        if (first)
+            busopt->bus = entry->bus;
+    }
+}
+
+#if defined(PLATFORM_LOCAL_DISABLE_I2C) || defined(PLATFORM_LOCAL_DISABLE_I3C) || \
+    defined(PLATFORM_LOCAL_DISABLE_SPP)
+static void drop_bus_type(bus_options* busopt, bus_config_type type)
+{
+    for (int i = 0; i < MAX_IxC_BUSES + MAX_SPP_BUSES; i++)
+    {
+        if (busopt->bus_config_type[i] == type)
+        {
+            busopt->bus_config_type[i] = BUS_CONFIG_NOT_ALLOWED;
+            busopt->bus_config_map[i] = 0;
+        }
+    }
+}
 #endif
+
+// Config layer 3: PLATFORM_LOCAL_DISABLE_* drop whole bus families coming
+// from dbus.
+static void target_apply_local_bus_disables(bus_options* busopt, config* cfg)
+{
+    (void)busopt;
+    (void)cfg;
+#ifdef PLATFORM_LOCAL_DISABLE_I2C
+    drop_bus_type(busopt, BUS_CONFIG_I2C);
+    busopt->enable_i2c = false;
+#endif
+#ifdef PLATFORM_LOCAL_DISABLE_I3C
+    drop_bus_type(busopt, BUS_CONFIG_I3C);
+    busopt->enable_i3c = false;
+#endif
+#ifdef PLATFORM_LOCAL_DISABLE_SPP
+    drop_bus_type(busopt, BUS_CONFIG_SPP);
+    busopt->enable_spp = false;
+#endif
+#if defined(PLATFORM_LOCAL_DISABLE_I2C) || defined(PLATFORM_LOCAL_DISABLE_I3C) || \
+    defined(PLATFORM_LOCAL_DISABLE_SPP)
+    for (int i = 0; i < MAX_IxC_BUSES + MAX_SPP_BUSES; i++)
+    {
+        if (busopt->bus_config_type[i] != BUS_CONFIG_NOT_ALLOWED)
+        {
+            busopt->bus = busopt->bus_config_map[i];
+            break;
+        }
+    }
+#endif
+#ifdef PLATFORM_LOCAL_DISABLE_FTDI
+    if (cfg != NULL)
+    {
+        for (int i = 0; i < MAX_SCAN_CHAINS; i++)
+        {
+            if (cfg->buscfg.ftdi_chains[i].source == FTDI_CONFIG_SOURCE_DBUS)
+            {
+                cfg->buscfg.ftdi_chains[i].configured = false;
+                cfg->buscfg.ftdi_chains[i].source = FTDI_CONFIG_SOURCE_NONE;
+                cfg->jtag.chains_type[i] = ASD_CHAIN_TYPE_JTAG;
+            }
+        }
+    }
+#endif
+}
+
+static STATUS target_get_bus_config(bus_options* busopt, config* cfg,
+                                    bool include_ftdi)
+{
+    STATUS result = ST_OK;
+
+    if (busopt == NULL || (include_ftdi && cfg == NULL))
+        return ST_ERR;
+
+    // Layer 1: all buses disabled.
+    busopt->enable_i2c = false;
+    busopt->enable_i3c = false;
+    busopt->enable_spp = false;
+    for (int i = 0; i < MAX_IxC_BUSES + MAX_SPP_BUSES; i++)
+    {
+        busopt->bus_config_type[i] = BUS_CONFIG_NOT_ALLOWED;
+        busopt->bus_config_map[i] = 0;
+    }
+
+    // Layer 2: dbus. FTDI layers 3/4 are applied by FTDI_resolve_config()
+    // and the --ftdi-buses source priority.
+    if (dbus_is_enabled())
+    {
+        result = ST_ERR;
+        Dbus_Handle* dbus = dbus_helper();
+        if (dbus)
+        {
+            if (dbus_connect(dbus) == ST_OK)
+            {
+                result = include_ftdi ?
+                    dbus_get_platform_bus_config(dbus, busopt, cfg) :
+                    dbus_get_i2c_i3c_bus_config(dbus, busopt);
+                if (result != ST_OK)
+                {
+                    ASD_log(ASD_LogLevel_Error, stream, option,
+                            "Failed to read platform bus configuration");
+                }
+                dbus_deinitialize(dbus);
+            }
+            free(dbus);
+        }
+        else
+        {
+            ASD_log(ASD_LogLevel_Error, stream, option,
+                    "failed to get dbus handle");
+        }
+    }
+
+    // Layer 3; layer 4 (-i/-c/-d) is applied by the server.
+    target_apply_local_bus_disables(busopt, include_ftdi ? cfg : NULL);
+    if (PLATFORM_LOCAL_BUSES[0].type != BUS_CONFIG_NOT_ALLOWED)
+    {
+        target_get_local_bus_config(busopt);
+        result = ST_OK;
+    }
 
 #ifdef ENABLE_DEBUG_LOGGING
     for (int i = 0; i < MAX_IxC_BUSES + MAX_SPP_BUSES; i++)
@@ -2005,6 +2297,16 @@ STATUS target_get_i2c_i3c_config(bus_options* busopt)
     }
 #endif
     return result;
+}
+
+STATUS target_get_i2c_i3c_config(bus_options* busopt)
+{
+    return target_get_bus_config(busopt, NULL, false);
+}
+
+STATUS target_get_platform_config(bus_options* busopt, config* cfg)
+{
+    return target_get_bus_config(busopt, cfg, true);
 }
 
 void target_chain_select_delay(Target_Control_Handle* state)

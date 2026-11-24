@@ -46,6 +46,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "cmocka.h"
 #include <safe_mem_lib.h>
 extern ASD_MSG msg_state;
+extern STATUS FTDI_SELECT_RESULT;
+extern unsigned int FTDI_WAIT_CALLS;
 extern bool should_remote_log(ASD_LogLevel, ASD_LogStream);
 extern int flock_cmd_index;
 #include "i2c_msg_builder_tests.h"
@@ -354,10 +356,12 @@ STATUS __wrap_target_event(Target_Control_Handle* state, struct pollfd poll_fd,
 
 struct asd_message msg_sent;
 STATUS FakeSendFunctionResult = ST_OK;
+static unsigned int fake_send_count = 0;
 
 STATUS FakeSendFunctionPtr(void* state, unsigned char* message, size_t length)
 {
     (void)state; /* unused */
+    fake_send_count++;
     memcpy(&msg_sent.header, message, sizeof(struct message_header));
     memcpy(msg_sent.buffer, message + sizeof(struct message_header),
            length - sizeof(struct message_header));
@@ -536,6 +540,8 @@ static int setup(void** state)
 {
     int cb_state = 1;
     IGNORE_CHECKS = false;
+    FTDI_SELECT_RESULT = ST_OK;
+    FTDI_WAIT_CALLS = 0;
     expect_default_bmc_version();
     FAKE_JTAG_HANDLER = (JTAG_Handler*)malloc(sizeof(JTAG_Handler));
     memset(FAKE_JTAG_HANDLER, 0, sizeof(JTAG_Handler));
@@ -865,13 +871,19 @@ void asd_msg_on_msg_recv_agent_control_supported_i2c_buses_test(void** state)
 void asd_msg_on_msg_recv_agent_control_downstream_version_test(void** state)
 {
     ASD_MSG* sdk = (*state);
-    char version[] = "ASD_BMC_v1.6.8_<wht-0.3-59-g064059a>";
+    char version[sizeof(asd_version) + sizeof(sdk->bmc_version) + 1];
+    int version_size = snprintf(version, sizeof(version), "%s_%.*s",
+                                asd_version, sdk->bmc_version_size,
+                                sdk->bmc_version);
+    assert_true(version_size >= 0);
+    assert_true((size_t)version_size < sizeof(version));
+
     get_fake_message(AGENT_CONTROL_TYPE, &sdk->in_msg.msg);
     sdk->in_msg.msg.header.cmd_stat = OBTAIN_DOWNSTREAM_VERSION_CMD;
     asd_msg_on_msg_recv();
     assert_int_equal(msg_sent.buffer[0], OBTAIN_DOWNSTREAM_VERSION_CMD);
-    assert_memory_equal(msg_sent.buffer + 1, version, sizeof(version));
-    assert_int_equal(msg_sent.header.size_lsb, sizeof(version));
+    assert_memory_equal(msg_sent.buffer + 1, version, (size_t)version_size + 1);
+    assert_int_equal(msg_sent.header.size_lsb, version_size + 1);
     assert_int_equal(msg_sent.header.size_msb, 0);
     assert_int_equal(msg_sent.header.cmd_stat, ASD_SUCCESS);
 }
@@ -1116,6 +1128,7 @@ void asd_msg_on_msg_recv_jtag_init_test(void** state)
 
     expect_check_shift_state();
     asd_msg_on_msg_recv();
+    assert_int_equal(msg_sent.header.type, JTAG_TYPE);
     assert_int_equal(msg_sent.header.size_lsb, 0);
     assert_int_equal(msg_sent.header.size_msb, 0);
     assert_int_equal(msg_sent.header.cmd_stat, ASD_SUCCESS);
@@ -1838,6 +1851,54 @@ void asd_msg_on_msg_recv_chain_select_test(void** state)
     expect_check_shift_state();
     asd_msg_on_msg_recv();
     assert_int_equal(msg_sent.header.cmd_stat, ASD_SUCCESS);
+}
+
+void asd_msg_on_msg_recv_ftdi_chain_dispatch_test(void** state)
+{
+    ASD_MSG* sdk = *state;
+    sdk->asd_cfg->jtag.chains_type[SCAN_CHAIN_1] = ASD_CHAIN_TYPE_FTDI;
+    get_fake_message(JTAG_TYPE, &sdk->in_msg.msg);
+    sdk->in_msg.msg.header.size_lsb = 4;
+    sdk->in_msg.msg.buffer[0] = WRITE_PINS;
+    sdk->in_msg.msg.buffer[1] = SCAN_CHAIN_SELECT + SCAN_CHAIN_1;
+    sdk->in_msg.msg.buffer[2] = WAIT_CYCLES_TCK_ENABLE;
+    sdk->in_msg.msg.buffer[3] = 12;
+    command_index = 0;
+
+    expect_any(__wrap_target_write, state);
+    expect_value(__wrap_target_write, pin, PIN_TCK_MUX_SELECT);
+    expect_value(__wrap_target_write, assert, true);
+    command_result[0] = ST_OK;
+
+    expect_check_shift_state();
+    asd_msg_on_msg_recv();
+    assert_int_equal(msg_sent.header.cmd_stat, ASD_SUCCESS);
+    assert_int_equal(sdk->active_scan_chain, SCAN_CHAIN_1);
+    assert_ptr_equal(sdk->active_jtag.handler, sdk->ftdi_handler);
+    assert_int_equal(FTDI_WAIT_CALLS, 1);
+}
+
+void asd_msg_on_msg_recv_ftdi_chain_select_failed_test(void** state)
+{
+    ASD_MSG* sdk = *state;
+    sdk->asd_cfg->jtag.chains_type[SCAN_CHAIN_1] = ASD_CHAIN_TYPE_FTDI;
+    FTDI_SELECT_RESULT = ST_ERR;
+    get_fake_message(JTAG_TYPE, &sdk->in_msg.msg);
+    sdk->in_msg.msg.header.size_lsb = 2;
+    sdk->in_msg.msg.buffer[0] = WRITE_PINS;
+    sdk->in_msg.msg.buffer[1] = SCAN_CHAIN_SELECT + SCAN_CHAIN_1;
+    command_index = 0;
+
+    expect_any(__wrap_target_write, state);
+    expect_value(__wrap_target_write, pin, PIN_TCK_MUX_SELECT);
+    expect_value(__wrap_target_write, assert, true);
+    command_result[0] = ST_OK;
+
+    expect_check_shift_state();
+    asd_msg_on_msg_recv();
+    assert_int_equal(msg_sent.header.cmd_stat, ASD_FAILURE_PROCESS_JTAG_MSG);
+    assert_int_equal(sdk->active_scan_chain, SCAN_CHAIN_0);
+    assert_ptr_equal(sdk->active_jtag.handler, sdk->jtag_handler);
 }
 
 void asd_msg_on_msg_recv_read_status_no_data_test(void** state)
@@ -4133,6 +4194,11 @@ int main()
             teardown),
         cmocka_unit_test_setup_teardown(asd_msg_on_msg_recv_chain_select_test,
                                         setup, teardown),
+        cmocka_unit_test_setup_teardown(
+            asd_msg_on_msg_recv_ftdi_chain_dispatch_test, setup, teardown),
+        cmocka_unit_test_setup_teardown(
+            asd_msg_on_msg_recv_ftdi_chain_select_failed_test, setup,
+            teardown),
         cmocka_unit_test_setup_teardown(
             asd_msg_on_msg_recv_read_status_no_data_test, setup, teardown),
         cmocka_unit_test_setup_teardown(

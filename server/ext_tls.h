@@ -42,6 +42,7 @@ extern void exttls_cleanup(void);
 extern STATUS exttls_on_accept(void* net_state, extnet_conn_t* pconn);
 extern STATUS exttls_init_client(extnet_conn_t* pconn);
 extern STATUS exttls_on_close_client(extnet_conn_t* pconn);
+extern STATUS exttls_process_handshake(void* net_state, extnet_conn_t* pconn);
 extern int exttls_recv(extnet_conn_t* pconn, void* pv_buf, size_t sz_len,
                        bool* b_data_pending);
 extern int exttls_send(extnet_conn_t* pconn, void* pv_buf, size_t sz_len);

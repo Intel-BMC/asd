@@ -58,7 +58,7 @@ enum verbose_level
     verbose_debug = 3,
 };
 
-const char *sopts = "d:r:w:o:a:b:nexvh";
+const char *sopts = "d:r:w:o:a:b:nexvhg";
 static const struct option lopts[] = {
     {"device",     required_argument,  NULL,   'd' },
     {"read",       required_argument,  NULL,   'r' },
@@ -68,6 +68,7 @@ static const struct option lopts[] = {
     {"broadcast",  required_argument,  NULL,   'b' },
     {"nopoll",     no_argument,        NULL,   'n' },
     {"event",      no_argument,        NULL,   'e' },
+    {"getpid",     no_argument,        NULL,   'g' },
     {"verbose",    no_argument,        NULL,   'x' },
     {"version",    no_argument,        NULL,   'v' },
     {"help",       no_argument,        NULL,   'h' },
@@ -96,6 +97,7 @@ static void print_help()
     printf("   --broadcast (-b): broadcast value for Broadcast CCC\n");
     printf("   --nopoll (-n): do not run poll() while reading data\n");
     printf("   --event (-e): run get event ioctl and print data if any\n");
+    printf("   --getpid (-g): query and print I3C Provisional ID\n");
     printf("   --verbose (-x): verbosity level, more 'x' - more verbose\n");
     printf("   --version (-v): print tool version\n");
     printf("   --help (-h): print this help\n");
@@ -210,6 +212,7 @@ int main(int argc, char* argv[])
     bool do_broadcast = false;
     uint8_t ba_action = 0;
     bool nopoll = false;
+    bool do_getpid = false;
     int opt;
     int ret;
     size_t i;
@@ -255,6 +258,9 @@ int main(int argc, char* argv[])
                 break;
             case 'e':
                 do_event = true;
+                break;
+            case 'g':
+                do_getpid = true;
                 break;
             default:
                 print_help();
@@ -467,5 +473,47 @@ int main(int argc, char* argv[])
         printf("\n");
     }
 
+    if (do_getpid)
+    {
+        trace(verbose_info, "Querying I3C Provisional ID from sysfs...\n");
+        
+        char sysfs_path[256];
+        char pid_str[32];
+        FILE* pidfile = NULL;
+        uint64_t pid = 0;
+        
+        // Try to read PID from sysfs for device 0
+        snprintf(sysfs_path, sizeof(sysfs_path), 
+                 "/sys/class/i3c-debug/i3c-debug-0/device/pid");
+        
+        pidfile = fopen(sysfs_path, "r");
+        if (pidfile != NULL)
+        {
+            if (fgets(pid_str, sizeof(pid_str), pidfile) != NULL)
+            {
+                // Parse hex string to 64-bit value
+                pid = strtoull(pid_str, NULL, 16);
+                trace(verbose_info, "Successfully read PID from sysfs\n");
+            }
+            else
+            {
+                trace(verbose_error, "Failed to read PID string from sysfs\n");
+                fclose(pidfile);
+                return -1;
+            }
+            fclose(pidfile);
+        }
+        else
+        {
+            trace(verbose_error, "Failed to open sysfs PID file: %s\n", sysfs_path);
+            return -1;
+        }
+
+        printf("I3C Provisional ID (PID): 0x%012llx\n", (unsigned long long)pid);
+
+        uint64_t socket_id = (pid >> 12) & 0x3;
+        printf("Socket ID (from PID bits [12:14]): %llu\n", (unsigned long long)socket_id);
+        return 0;
+    }
     return 0;
 }

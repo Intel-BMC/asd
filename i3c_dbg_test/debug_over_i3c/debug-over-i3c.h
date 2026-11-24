@@ -34,7 +34,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <linux/types.h>
 #pragma GCC diagnostic pop
 
-
+struct i3c_debug_get_pid {
+    __u64 pid;
+};
 
 struct i3c_debug_opcode_ccc {
     __u8 opcode;
@@ -63,4 +65,7 @@ struct i3c_get_event_data {
 
 #define I3C_DEBUG_IOCTL_GET_EVENT_DATA \
 	_IOWR(I3C_DEBUG_IOCTL_BASE, 0x43, struct i3c_get_event_data)
+
+#define I3C_DEBUG_IOCTL_GET_PID \
+        _IOR(I3C_DEBUG_IOCTL_BASE, 0x44, struct i3c_debug_get_pid)
 #endif // AT_SCALE_DEBUG_DEBUG_OVER_I3C_H

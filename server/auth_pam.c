@@ -34,12 +34,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "auth_pam.h"
 
 #include <errno.h>
+#include <netinet/in.h>
 #include <openssl/rand.h>
 #include <safe_str_lib.h>
 #include <security/pam_appl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -203,26 +205,92 @@ static auth_ret_t credentials_are_valid(unsigned char* cp_password,
     return ret;
 }
 
+/* Maximum number of distinct client source addresses tracked for lockout. */
+#define MAX_TRACKED_SOURCES 16
+
+typedef struct
+{
+    struct in6_addr addr;
+    bool in_use;
+    time_t attempts[INVALID_AUTH_MAX_ATTEMPTS];
+    time_t t_lockout;
+    time_t last_seen;
+} auth_source_t;
+
+static auth_source_t sg_sources[MAX_TRACKED_SOURCES];
+
+/** @brief Get the peer IPv6 address (IPv4 clients appear as mapped addresses).
+ */
+static STATUS get_peer_addr(int sockfd, struct in6_addr* out)
+{
+    struct sockaddr_in6 addr;
+    socklen_t len = sizeof(addr);
+    if (getpeername(sockfd, (struct sockaddr*)&addr, &len) != 0)
+    {
+        return ST_ERR;
+    }
+    *out = addr.sin6_addr;
+    return ST_OK;
+}
+
+/** @brief Find (or allocate) the lockout-tracking entry for a source address.
+ *
+ *  Uses a fixed table; when full the least-recently-seen entry is evicted.
+ *  Never returns NULL.
+ */
+static auth_source_t* auth_source_get(const struct in6_addr* addr, time_t now)
+{
+    int free_idx = -1;
+    int evict_idx = -1;
+    time_t oldest = 0;
+
+    for (int i = 0; i < MAX_TRACKED_SOURCES; i++)
+    {
+        if (sg_sources[i].in_use &&
+            memcmp(&sg_sources[i].addr, addr, sizeof(*addr)) == 0)
+        {
+            sg_sources[i].last_seen = now;
+            return &sg_sources[i];
+        }
+        if (!sg_sources[i].in_use && free_idx < 0)
+        {
+            free_idx = i;
+        }
+        if (evict_idx < 0 || sg_sources[i].last_seen < oldest)
+        {
+            oldest = sg_sources[i].last_seen;
+            evict_idx = i;
+        }
+    }
+
+    int idx = (free_idx >= 0) ? free_idx : evict_idx;
+    auth_source_t* src = &sg_sources[idx];
+    explicit_bzero(src, sizeof(*src));
+    src->addr = *addr;
+    src->in_use = true;
+    src->last_seen = now;
+    return src;
+}
+
 /** @brief Record an invalid auth attempt and determine auth lockout.
  *
- *  Tracks unsuccessful auth attempts and indicates if a lockout should be
- *  enforced. if the number of invalid attempts is greater than
- *  INVALID_AUTH_MAX_ATTEMPS within INVALID_AUTH_PERIOD_NSECS seconds then
- *  auth is locked out.
+ *  Tracks unsuccessful auth attempts for a single source and indicates if a
+ *  lockout should be enforced. If the number of invalid attempts is greater
+ *  than INVALID_AUTH_MAX_ATTEMPTS within INVALID_AUTH_PERIOD_NSECS seconds then
+ *  auth is locked out for that source.
  *
  *  @return Returns AUTHRET_LOCKOUT if invalid auth attempts are too frequent.
  */
-static auth_ret_t auth_track_attempt(auth_ret_t err_code)
+static auth_ret_t auth_track_attempt(auth_source_t* src, auth_ret_t err_code,
+                                     time_t t_now)
 {
-    static time_t ats_attempts[INVALID_AUTH_MAX_ATTEMPTS] = {0};
-    time_t t_now = time(0L);
     int n_invalid_in_period = 1;
     int n_oldest_index = 0;
 
     if (AUTHRET_OK == err_code)
     {
         // Valid authentication, clear out attempts.
-        explicit_bzero(ats_attempts, sizeof(ats_attempts));
+        explicit_bzero(src->attempts, sizeof(src->attempts));
     }
     else if (AUTHRET_UNAUTHORIZED == err_code ||
              AUTHRET_INVALIDDATA == err_code)
@@ -231,36 +299,22 @@ static auth_ret_t auth_track_attempt(auth_ret_t err_code)
         for (i = 0; i < INVALID_AUTH_MAX_ATTEMPTS; i++)
         {
             // Find the oldest attempt.
-            if (ats_attempts[i] < ats_attempts[n_oldest_index])
+            if (src->attempts[i] < src->attempts[n_oldest_index])
             {
                 n_oldest_index = i;
             }
-            // Increment invalid login count for each attempt within
-            // the window
-            if (ats_attempts[i] > (t_now - INVALID_AUTH_PERIOD_NSECS))
+            // Count invalid logins within the window.
+            if (src->attempts[i] > (t_now - INVALID_AUTH_PERIOD_NSECS))
             {
-#ifdef ENABLE_DEBUG_LOGGING
-                ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Network,
-                        ASD_LogOption_None,
-                        "Invalid auth attempt [%d] %lld > %lld", i,
-                        (long long)ats_attempts[i],
-                        (long long)(t_now - INVALID_AUTH_PERIOD_NSECS));
-#endif
                 n_invalid_in_period++;
             }
         }
         // Record this invalid attempt replacing the oldest.
-        ats_attempts[n_oldest_index] = t_now;
+        src->attempts[n_oldest_index] = t_now;
         if (n_invalid_in_period > INVALID_AUTH_MAX_ATTEMPTS)
         {
             err_code = AUTHRET_LOCKOUT;
         }
-#ifdef ENABLE_DEBUG_LOGGING
-        ASD_log(ASD_LogLevel_Debug, ASD_LogStream_Network, ASD_LogOption_None,
-                "Invalid auth attempt #%d/%d [%d] %lld err %d",
-                n_invalid_in_period, INVALID_AUTH_MAX_ATTEMPTS, n_oldest_index,
-                (long long)t_now, err_code);
-#endif
     }
     return err_code;
 }
@@ -277,7 +331,8 @@ static auth_ret_t auth_track_attempt(auth_ret_t err_code)
  *                  AUTHAUTH_LOCKOUT if too many invalid auth attempts have
  *                  been made
  */
-static auth_ret_t authenticate_client(char* cp_buf, int n_num_read)
+static auth_ret_t authenticate_client(auth_source_t* src, char* cp_buf,
+                                      int n_num_read, time_t now)
 {
     auth_ret_t ret;
     auth_handshake_req_t* phdr = (auth_handshake_req_t*)cp_buf;
@@ -309,7 +364,7 @@ static auth_ret_t authenticate_client(char* cp_buf, int n_num_read)
                     ASD_LogOption_None, "Unauthenticated connection attempt");
         }
     }
-    return auth_track_attempt(ret);
+    return auth_track_attempt(src, ret, now);
 }
 
 /** @brief Send handshake response back to the client
@@ -382,16 +437,27 @@ STATUS authpam_client_handshake(Session* session, ExtNet* net_state,
                                 extnet_conn_t* p_extconn)
 {
     static char ca_buf[10240];
-    static time_t t_lockout = 0;
     bool b_data_pending = false;
+    bool b_active_lockout = false;
     int n_read;
     auth_ret_t ret;
     auth_handshake_req_t lockout_req;
+    struct in6_addr peer;
+    auth_source_t* src;
+    time_t now = time(0L);
 
     if (!session || !net_state || !p_extconn)
     {
         return ST_ERR;
     }
+
+    // Track lockout state per source address so one attacker cannot lock out
+    // other clients. Fall back to a shared entry if the peer is unknown.
+    if (ST_OK != get_peer_addr(p_extconn->sockfd, &peer))
+    {
+        explicit_bzero(&peer, sizeof(peer));
+    }
+    src = auth_source_get(&peer, now);
 
     // We only need this for b_lockout but always do it so timing will be
     // same
@@ -410,11 +476,15 @@ STATUS authpam_client_handshake(Session* session, ExtNet* net_state,
         }
         else
         {
-            if (time(0) < t_lockout)
+            if (now < src->t_lockout)
             {
-                // Validate a random password to keep timing the
-                // same.
-                authenticate_client((char*)&lockout_req, 20);
+                // Active lockout for this source. Validate a random password so
+                // the response time matches a normal attempt (anti-timing
+                // side-channel), but do not record the attempt or move the
+                // deadline.
+                b_active_lockout = true;
+                credentials_are_valid(lockout_req.auth_password,
+                                      sizeof(lockout_req.auth_password));
                 ret = AUTHRET_LOCKOUT;
             }
             else if (b_data_pending)
@@ -426,7 +496,7 @@ STATUS authpam_client_handshake(Session* session, ExtNet* net_state,
             else
             {
                 // Validate the header and password as read.
-                ret = authenticate_client(ca_buf, n_read);
+                ret = authenticate_client(src, ca_buf, n_read, now);
             }
         }
         explicit_bzero(&ca_buf, sizeof(ca_buf));
@@ -454,7 +524,13 @@ STATUS authpam_client_handshake(Session* session, ExtNet* net_state,
                                     AUTH_HANDSHAKE_SYSERR);
             break;
         case AUTHRET_LOCKOUT:
-            t_lockout = time(0L) + INVALID_AUTH_LOCKOUT_NSECS;
+            // Arm the deadline only when the lockout is freshly triggered by a
+            // new failure, never on a request that arrives during an active
+            // lockout (prevents indefinite-lockout DoS).
+            if (!b_active_lockout)
+            {
+                src->t_lockout = now + INVALID_AUTH_LOCKOUT_NSECS;
+            }
             // intentional fallthrough
         case AUTHRET_UNAUTHORIZED:
         case AUTHRET_INVALIDDATA:

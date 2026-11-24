@@ -61,15 +61,31 @@ uint64_t failures = 0;
 const ir_shift_size_map ir_map[] = {{0x0E7BB013, IR14_SHIFT_SIZE},
                                     {0x00044113, IR16_SHIFT_SIZE},
                                     {0x00111113, IR16_SHIFT_SIZE},
+                                    {0x00133113, IR16_SHIFT_SIZE},
                                     {0x0E7C5013, IR14_SHIFT_SIZE},
                                     {0x00128113, IR12_SHIFT_SIZE},
                                     {0x00125113, IR16_SHIFT_SIZE},
                                     {0x00138113, IR12_SHIFT_SIZE},
                                     {0x0E7D4113, IR08_SHIFT_SIZE},
-                                    {0x0012d113, IR16_SHIFT_SIZE}};
+                                    {0x0012d113, IR16_SHIFT_SIZE},
+                                    {0x00168113, IR12_SHIFT_SIZE},
+                                    {0x00155113, IR16_SHIFT_SIZE}};
 
 #define MAP_LINE_SIZE 55
 char ir_size_map_str[((sizeof(ir_map)/sizeof(ir_shift_size_map)) + 6) * MAP_LINE_SIZE];
+
+// Look up IR shift size for a discovered IDCODE; version nibble [31:28] ignored.
+// Returns 0 when the IDCODE is not present in ir_map.
+unsigned int lookup_ir_shift_size(unsigned int idcode)
+{
+    unsigned int part = idcode & IR_SIG_MASK;
+    for (size_t i = 0; i < sizeof(ir_map) / sizeof(ir_shift_size_map); i++)
+    {
+        if ((ir_map[i].signature & IR_SIG_MASK) == part)
+            return ir_map[i].ir_shift_size;
+    }
+    return 0;
+}
 
 #ifndef UNIT_TEST_MAIN
 int main(int argc, char** argv)
@@ -150,6 +166,29 @@ STATUS i3c_dbg_test_main(int argc, char** argv)
                     {
                         if (discovery(state, &uncore[i], &args) == ST_OK)
                         {
+                            if (!args.ir_size_user_set && uncore[i].numUncores > 0)
+                            {
+                                unsigned int mapped =
+                                    lookup_ir_shift_size(uncore[i].idcode[0]);
+                                if (mapped != 0)
+                                {
+                                    if (mapped != args.ir_shift_size)
+                                        ASD_log(ASD_LogLevel_Info, stream, option,
+                                            "Auto-selected IR shift size 0x%x "
+                                            "for IDCODE 0x%08x",
+                                            mapped, uncore[i].idcode[0]);
+                                    args.ir_shift_size = mapped;
+                                }
+                                else
+                                {
+                                    ASD_log(ASD_LogLevel_Warning, stream, option,
+                                        "IDCODE 0x%08x not in IR-size table; "
+                                        "using IR shift size 0x%x. Override with "
+                                        "--ir-size if the TAP test fails.",
+                                        uncore[i].idcode[0], IR12_SHIFT_SIZE);
+                                    args.ir_shift_size = IR12_SHIFT_SIZE;
+                                }
+                            }
                             if (reset_jtag_to_rti_spp(state, &args) == ST_OK)
                             {
                                 if (i3c_dbg_test(state, &uncore[i], &args) == ST_OK)
@@ -198,6 +237,7 @@ STATUS parse_arguments(int argc, char** argv, i3c_dbg_test_args* args)
     args->log_streams = DEFAULT_LOG_STREAMS;
     args->human_readable = DEFAULT_TAP_DATA_PATTERN;
     args->ir_shift_size = 12;
+    args->ir_size_user_set = false;
     args->loop_forever = false;
     args->numIterations = DEFAULT_NUMBER_TEST_ITERATIONS;
     args->runTime = DEFAULT_RUNTIME;
@@ -314,6 +354,7 @@ STATUS parse_arguments(int argc, char** argv, i3c_dbg_test_args* args)
             }
             case ARG_IR_SIZE:
                 args->ir_shift_size = (unsigned int)strtol(optarg, NULL, 16);
+                args->ir_size_user_set = true;
                 if (args->ir_shift_size > MAX_IR_SHIFT_SIZE)
                 {
                     showUsage(argv);

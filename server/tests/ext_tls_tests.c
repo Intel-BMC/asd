@@ -38,6 +38,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string.h>
 #include <sys/socket.h>
 #include <syslog.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <time.h>
 
 #include "../ext_network.h"
 #include "../ext_tls.h"
@@ -522,6 +525,36 @@ void expect_setsockopt(bool success, int expected_fd)
         SETSOCKOPT_RESULT = 1;
 }
 
+int FCNTL_GETFL_RESULT = 0;
+int FCNTL_SETFL_RESULT = 0;
+int __wrap_fcntl(int fd, int cmd, ...)
+{
+    check_expected(fd);
+    check_expected(cmd);
+    if (cmd == F_SETFL)
+        return FCNTL_SETFL_RESULT;
+    return FCNTL_GETFL_RESULT;
+}
+
+// Expect the F_GETFL + F_SETFL pair used to set O_NONBLOCK.
+void expect_fcntl_nonblocking(bool success, int expected_fd)
+{
+    expect_value(__wrap_fcntl, fd, expected_fd);
+    expect_value(__wrap_fcntl, cmd, F_GETFL);
+    expect_value(__wrap_fcntl, fd, expected_fd);
+    expect_value(__wrap_fcntl, cmd, F_SETFL);
+    FCNTL_GETFL_RESULT = 0;
+    FCNTL_SETFL_RESULT = success ? 0 : -1;
+}
+
+// Expect only the F_GETFL call, returning failure (-1).
+void expect_fcntl_getfl_fail(int expected_fd)
+{
+    expect_value(__wrap_fcntl, fd, expected_fd);
+    expect_value(__wrap_fcntl, cmd, F_GETFL);
+    FCNTL_GETFL_RESULT = -1;
+}
+
 void expect_exttls_init(char* certfile)
 {
     expect_SSL_load_error_strings();
@@ -655,12 +688,25 @@ void exttls_on_accept_invalid_socket_test(void** state)
     assert_int_equal(ST_ERR, exttls_on_accept(&dummy_net_state, &conn));
 }
 
+void exttls_on_accept_fcntl_failure_test(void** state)
+{
+    (void)state;
+    int expected_fd = 77;
+    int dummy_net_state;
+    extnet_conn_t conn;
+    conn.sockfd = expected_fd;
+    expect_fcntl_getfl_fail(expected_fd);
+    assert_int_equal(ST_ERR, exttls_on_accept(&dummy_net_state, &conn));
+}
+
 void exttls_on_accept_ssl_new_failure_test(void** state)
 {
     (void)state;
+    int expected_fd = 1;
     int dummy_net_state;
     extnet_conn_t conn;
-    conn.sockfd = 1;
+    conn.sockfd = expected_fd;
+    expect_fcntl_nonblocking(true, expected_fd);
     expect_SSL_new(false);
     assert_int_equal(ST_ERR, exttls_on_accept(&dummy_net_state, &conn));
 }
@@ -672,80 +718,12 @@ void exttls_on_accept_SSL_set_fd_failure_test(void** state)
     int dummy_net_state;
     extnet_conn_t conn;
     conn.sockfd = expected_fd;
+    expect_fcntl_nonblocking(true, expected_fd);
     expect_SSL_new(true);
     expect_SSL_set_fd(false, expected_fd);
+    // on failure on_accept frees the SSL object
+    expect_any(__wrap_SSL_free, ssl);
     assert_int_equal(ST_ERR, exttls_on_accept(&dummy_net_state, &conn));
-}
-
-void exttls_on_accept_setsockopt_failure_test(void** state)
-{
-    (void)state;
-    int expected_fd = 77;
-    int dummy_net_state;
-    extnet_conn_t conn;
-    conn.sockfd = expected_fd;
-    expect_SSL_new(true);
-    expect_SSL_set_fd(true, expected_fd);
-    expect_setsockopt(false, expected_fd);
-    assert_int_equal(ST_ERR, exttls_on_accept(&dummy_net_state, &conn));
-}
-
-void exttls_on_accept_SSL_accept_fatal_failure_test(void** state)
-{
-    (void)state;
-    int expected_fd = 77;
-    int dummy_net_state;
-    extnet_conn_t conn;
-    conn.sockfd = expected_fd;
-    expect_SSL_new(true);
-    expect_SSL_set_fd(true, expected_fd);
-    expect_setsockopt(true, expected_fd);
-    expect_SSL_accept(ACCEPT_FAIL_FATAL);
-    assert_int_equal(ST_ERR, exttls_on_accept(&dummy_net_state, &conn));
-}
-
-void exttls_on_accept_SSL_accept_not_successful_test(void** state)
-{
-    (void)state;
-    int expected_fd = 77;
-    int dummy_net_state;
-    extnet_conn_t conn;
-    conn.sockfd = expected_fd;
-    expect_SSL_new(true);
-    expect_SSL_set_fd(true, expected_fd);
-    expect_setsockopt(true, expected_fd);
-    expect_SSL_accept(ACCEPT_FAIL_NOT_SUCCESSFUL);
-    assert_int_equal(ST_ERR, exttls_on_accept(&dummy_net_state, &conn));
-}
-
-void exttls_on_accept_SSL_accept_timeout_test(void** state)
-{
-    (void)state;
-    int expected_fd = 77;
-    int dummy_net_state;
-    extnet_conn_t conn;
-    conn.sockfd = expected_fd;
-    expect_SSL_new(true);
-    expect_SSL_set_fd(true, expected_fd);
-    expect_setsockopt(true, expected_fd);
-    expect_SSL_accept(ACCEPT_FAIL_TIMEOUT);
-    assert_int_equal(ST_ERR, exttls_on_accept(&dummy_net_state, &conn));
-}
-
-void exttls_on_accept_SSL_get_peer_certificate_failure_test(void** state)
-{
-    (void)state;
-    int expected_fd = 77;
-    int dummy_net_state;
-    extnet_conn_t conn;
-    conn.sockfd = expected_fd;
-    expect_SSL_new(true);
-    expect_SSL_set_fd(true, expected_fd);
-    expect_setsockopt(true, expected_fd);
-    expect_SSL_accept(ACCEPT_FAIL_NONE);
-    // a client certificate is not required
-    expect_SSL_get_peer_certificate(false);
-    assert_int_equal(ST_OK, exttls_on_accept(&dummy_net_state, &conn));
 }
 
 void exttls_on_accept_success_test(void** state)
@@ -755,12 +733,145 @@ void exttls_on_accept_success_test(void** state)
     int dummy_net_state;
     extnet_conn_t conn;
     conn.sockfd = expected_fd;
+    expect_fcntl_nonblocking(true, expected_fd);
     expect_SSL_new(true);
     expect_SSL_set_fd(true, expected_fd);
-    expect_setsockopt(true, expected_fd);
-    expect_SSL_accept(ACCEPT_FAIL_NONE);
-    expect_SSL_get_peer_certificate(true);
+    // on_accept no longer performs the handshake; it only arms the deadline.
     assert_int_equal(ST_OK, exttls_on_accept(&dummy_net_state, &conn));
+    assert_false(conn.b_handshake_complete);
+}
+
+void exttls_process_handshake_invalid_params_test(void** state)
+{
+    (void)state;
+    int dummy_net_state;
+    int fake_ssl = 8;
+    extnet_conn_t conn;
+    conn.p_hdlr_data = &fake_ssl;
+    assert_int_equal(ST_ERR, exttls_process_handshake(NULL, &conn));
+    assert_int_equal(ST_ERR, exttls_process_handshake(&dummy_net_state, NULL));
+    conn.p_hdlr_data = NULL;
+    assert_int_equal(ST_ERR,
+                     exttls_process_handshake(&dummy_net_state, &conn));
+}
+
+void exttls_process_handshake_deadline_exceeded_test(void** state)
+{
+    (void)state;
+    int dummy_net_state;
+    int fake_ssl = 8;
+    extnet_conn_t conn;
+    conn.sockfd = 77;
+    conn.p_hdlr_data = &fake_ssl;
+    conn.b_handshake_complete = false;
+    // Deadline in the past (monotonic now is always > 0) -> expired.
+    conn.handshake_deadline.tv_sec = 0;
+    conn.handshake_deadline.tv_nsec = 0;
+    assert_int_equal(ST_ERR,
+                     exttls_process_handshake(&dummy_net_state, &conn));
+    assert_false(conn.b_handshake_complete);
+}
+
+void exttls_process_handshake_want_read_test(void** state)
+{
+    (void)state;
+    int dummy_net_state;
+    int fake_ssl = 8;
+    extnet_conn_t conn;
+    conn.sockfd = 77;
+    conn.p_hdlr_data = &fake_ssl;
+    conn.b_handshake_complete = false;
+    conn.handshake_deadline.tv_sec = LONG_MAX;
+    conn.handshake_deadline.tv_nsec = 0;
+    expect_any(__wrap_SSL_accept, ssl);
+    SSL_ACCEPT_RESULT = -1;
+    SSL_ACCEPT_ERRNO = 0;
+    expect_any(__wrap_SSL_get_error, s);
+    expect_value(__wrap_SSL_get_error, ret_code, -1);
+    SSL_GET_ERROR_RESULT = SSL_ERROR_WANT_READ;
+    assert_int_equal(ST_OK, exttls_process_handshake(&dummy_net_state, &conn));
+    assert_false(conn.b_handshake_complete);
+}
+
+void exttls_process_handshake_want_write_test(void** state)
+{
+    (void)state;
+    int dummy_net_state;
+    int fake_ssl = 8;
+    extnet_conn_t conn;
+    conn.sockfd = 77;
+    conn.p_hdlr_data = &fake_ssl;
+    conn.b_handshake_complete = false;
+    conn.handshake_deadline.tv_sec = LONG_MAX;
+    conn.handshake_deadline.tv_nsec = 0;
+    expect_any(__wrap_SSL_accept, ssl);
+    SSL_ACCEPT_RESULT = -1;
+    SSL_ACCEPT_ERRNO = 0;
+    expect_any(__wrap_SSL_get_error, s);
+    expect_value(__wrap_SSL_get_error, ret_code, -1);
+    SSL_GET_ERROR_RESULT = SSL_ERROR_WANT_WRITE;
+    assert_int_equal(ST_OK, exttls_process_handshake(&dummy_net_state, &conn));
+    assert_false(conn.b_handshake_complete);
+}
+
+void exttls_process_handshake_fatal_test(void** state)
+{
+    (void)state;
+    int dummy_net_state;
+    int fake_ssl = 8;
+    extnet_conn_t conn;
+    conn.sockfd = 77;
+    conn.p_hdlr_data = &fake_ssl;
+    conn.b_handshake_complete = false;
+    conn.handshake_deadline.tv_sec = LONG_MAX;
+    conn.handshake_deadline.tv_nsec = 0;
+    expect_any(__wrap_SSL_accept, ssl);
+    SSL_ACCEPT_RESULT = -1;
+    SSL_ACCEPT_ERRNO = 0;
+    expect_any(__wrap_SSL_get_error, s);
+    expect_value(__wrap_SSL_get_error, ret_code, -1);
+    SSL_GET_ERROR_RESULT = SSL_ERROR_SSL;
+    expect_ERR_error_string_n();
+    assert_int_equal(ST_ERR, exttls_process_handshake(&dummy_net_state, &conn));
+    assert_false(conn.b_handshake_complete);
+}
+
+void exttls_process_handshake_complete_no_cert_test(void** state)
+{
+    (void)state;
+    int dummy_net_state;
+    int fake_ssl = 8;
+    extnet_conn_t conn;
+    conn.sockfd = 77;
+    conn.p_hdlr_data = &fake_ssl;
+    conn.b_handshake_complete = false;
+    conn.handshake_deadline.tv_sec = LONG_MAX;
+    conn.handshake_deadline.tv_nsec = 0;
+    expect_any(__wrap_SSL_accept, ssl);
+    SSL_ACCEPT_RESULT = 1;
+    SSL_ACCEPT_ERRNO = 0;
+    expect_SSL_get_peer_certificate(false);
+    assert_int_equal(ST_OK, exttls_process_handshake(&dummy_net_state, &conn));
+    assert_true(conn.b_handshake_complete);
+}
+
+void exttls_process_handshake_complete_with_cert_test(void** state)
+{
+    (void)state;
+    int dummy_net_state;
+    int fake_ssl = 8;
+    extnet_conn_t conn;
+    conn.sockfd = 77;
+    conn.p_hdlr_data = &fake_ssl;
+    conn.b_handshake_complete = false;
+    conn.handshake_deadline.tv_sec = LONG_MAX;
+    conn.handshake_deadline.tv_nsec = 0;
+    expect_any(__wrap_SSL_accept, ssl);
+    SSL_ACCEPT_RESULT = 1;
+    SSL_ACCEPT_ERRNO = 0;
+    expect_SSL_get_peer_certificate(true);
+    assert_int_equal(ST_OK, exttls_process_handshake(&dummy_net_state, &conn));
+    assert_true(conn.b_handshake_complete);
 }
 
 void exttls_init_client_invalid_params_test(void** state)
@@ -946,15 +1057,17 @@ int main()
         cmocka_unit_test(exttls_cleanup_success_test),
         cmocka_unit_test(exttls_on_accept_invalid_params_test),
         cmocka_unit_test(exttls_on_accept_invalid_socket_test),
+        cmocka_unit_test(exttls_on_accept_fcntl_failure_test),
         cmocka_unit_test(exttls_on_accept_ssl_new_failure_test),
         cmocka_unit_test(exttls_on_accept_SSL_set_fd_failure_test),
-        cmocka_unit_test(exttls_on_accept_setsockopt_failure_test),
-        cmocka_unit_test(exttls_on_accept_SSL_accept_fatal_failure_test),
-        cmocka_unit_test(exttls_on_accept_SSL_accept_not_successful_test),
-        cmocka_unit_test(exttls_on_accept_SSL_accept_timeout_test),
-        cmocka_unit_test(
-            exttls_on_accept_SSL_get_peer_certificate_failure_test),
         cmocka_unit_test(exttls_on_accept_success_test),
+        cmocka_unit_test(exttls_process_handshake_invalid_params_test),
+        cmocka_unit_test(exttls_process_handshake_deadline_exceeded_test),
+        cmocka_unit_test(exttls_process_handshake_want_read_test),
+        cmocka_unit_test(exttls_process_handshake_want_write_test),
+        cmocka_unit_test(exttls_process_handshake_fatal_test),
+        cmocka_unit_test(exttls_process_handshake_complete_no_cert_test),
+        cmocka_unit_test(exttls_process_handshake_complete_with_cert_test),
         cmocka_unit_test(exttls_init_client_invalid_params_test),
         cmocka_unit_test(exttls_init_client_success_test),
         cmocka_unit_test(exttls_on_close_client_invalid_params_test),

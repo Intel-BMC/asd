@@ -29,6 +29,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -38,6 +39,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -397,4 +399,69 @@ int extnet_send(ExtNet* state, extnet_conn_t* pconn, void* pv_buf,
         n_ret = state->p_hdlrs->send(pconn, pv_buf, sz_len);
     }
     return n_ret;
+}
+
+/** @brief Switch an authenticated connection to bounded blocking I/O.
+ *
+ *  Accepted sockets are non-blocking so a slow unauthenticated peer cannot
+ *  stall the event loop during the transport handshake or authentication.
+ *  Once the client is authenticated, a TLS record that arrives in pieces over
+ *  a high-latency link must be waited for rather than treated as a fatal
+ *  read error, and a full send buffer must not drop a response. Clear
+ *  O_NONBLOCK and bound each read/write with SO_RCVTIMEO/SO_SNDTIMEO.
+ *
+ *  @param [in] state Pointer to the network state.
+ *  @param [in] pconn Authenticated connection.
+ *  @return ST_OK if successful, ST_ERR otherwise.
+ */
+STATUS extnet_set_session_blocking(ExtNet* state, extnet_conn_t* pconn)
+{
+    struct timeval recv_timeout = {EXTNET_SESSION_RECV_TIMEOUT_SEC, 0};
+    struct timeval send_timeout = {EXTNET_SESSION_SEND_TIMEOUT_SEC, 0};
+    int flags;
+
+    if (!state || !pconn)
+    {
+        ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network, ASD_LogOption_None,
+                "%s called with invalid pointer", __FUNCTION__);
+        return ST_ERR;
+    }
+
+    if (pconn->sockfd < 0)
+    {
+        ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network, ASD_LogOption_None,
+                "%s called with invalid file descriptor %d", __FUNCTION__,
+                pconn->sockfd);
+        return ST_ERR;
+    }
+
+    flags = fcntl(pconn->sockfd, F_GETFL, 0);
+    if (flags == -1 ||
+        fcntl(pconn->sockfd, F_SETFL, flags & ~O_NONBLOCK) == -1)
+    {
+        ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network, ASD_LogOption_None,
+                "Failed to set blocking mode on fd %d: errno %d",
+                pconn->sockfd, errno);
+        return ST_ERR;
+    }
+
+    if (setsockopt(pconn->sockfd, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout,
+                   sizeof(recv_timeout)) != 0)
+    {
+        ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network, ASD_LogOption_None,
+                "setsockopt(SO_RCVTIMEO) failed on fd %d: errno %d",
+                pconn->sockfd, errno);
+        return ST_ERR;
+    }
+
+    if (setsockopt(pconn->sockfd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout,
+                   sizeof(send_timeout)) != 0)
+    {
+        ASD_log(ASD_LogLevel_Error, ASD_LogStream_Network, ASD_LogOption_None,
+                "setsockopt(SO_SNDTIMEO) failed on fd %d: errno %d",
+                pconn->sockfd, errno);
+        return ST_ERR;
+    }
+
+    return ST_OK;
 }

@@ -130,11 +130,22 @@ static void test_disconnect_bpk(void** unused)
     assert_int_equal(result, ST_OK);
 }
 
+// Test IDCODE -> IR shift size auto-selection (version nibble [31:28] ignored)
+static void test_lookup_ir_shift_size(void** unused)
+{
+    (void)unused;
+    assert_int_equal(lookup_ir_shift_size(0x40155113), IR16_SHIFT_SIZE); // GNRD (ver 0x4)
+    assert_int_equal(lookup_ir_shift_size(0x00168113), IR12_SHIFT_SIZE); // DMR
+    assert_int_equal(lookup_ir_shift_size(0xE0128113), IR12_SHIFT_SIZE); // GNR (ver 0xE)
+    assert_int_equal(lookup_ir_shift_size(0xDEADBEEF), 0);               // unknown -> default
+}
+
 // Main function to run tests
 int main(void)
 {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_parse_arguments),
+        cmocka_unit_test(test_lookup_ir_shift_size),
         cmocka_unit_test(test_initialize_bpk),
         cmocka_unit_test(test_configure_bpk),
         cmocka_unit_test(test_disconnect_bpk),

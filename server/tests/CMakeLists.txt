@@ -78,6 +78,7 @@ set_target_properties(
         -Wl,--wrap=auth_init -Wl,--wrap=extnet_init -Wl,--wrap=extnet_open_external_socket \
         -Wl,--wrap=extnet_send -Wl,--wrap=extnet_accept_connection -Wl,--wrap=extnet_close_client \
         -Wl,--wrap=auth_client_handshake -Wl,--wrap=extnet_recv -Wl,--wrap=close -Wl,--wrap=read \
+        -Wl,--wrap=extnet_set_session_blocking \
         -Wl,--wrap=eventfd -Wl,--wrap=poll \
         -Wl,--wrap=sd_journal_send_with_location -Wl,--wrap=inet_ntop -Wl,--wrap=gettimeofday"
   )
@@ -126,7 +127,7 @@ set_target_properties(
                      -Wl,--wrap=strcpy_safe \
                      -Wl,--wrap=RAND_bytes -Wl,--wrap=extnet_recv \
                      -Wl,--wrap=session_get_authenticated_conn \
-                     -Wl,--wrap=malloc -Wl,--wrap=calloc"
+                     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=time -Wl,--wrap=getpeername"
   )
 
 #
@@ -153,7 +154,7 @@ set_target_properties(
     LINK_FLAGS
     "-Wl,--wrap=ASD_log -Wl,--wrap=malloc -Wl,--wrap=signal \
         -Wl,--wrap=socket -Wl,--wrap=setsockopt -Wl,--wrap=bind \
-        -Wl,--wrap=listen -Wl,--wrap=accept -Wl,--wrap=close"
+        -Wl,--wrap=listen -Wl,--wrap=accept -Wl,--wrap=close -Wl,--wrap=fcntl"
   )
 
 #
@@ -172,6 +173,11 @@ set_target_properties(ext_tcp_tests
 add_executable(ext_tls_tests ../ext_tls.c ext_tls_tests.c)
 set_property(TARGET ext_tls_tests PROPERTY C_STANDARD 99)
 add_test(ext_tls_test ext_tls_tests)
+set_tests_properties(
+  ext_tls_test
+  PROPERTIES
+    PASS_REGULAR_EXPRESSION "PASSED"
+    FAIL_REGULAR_EXPRESSION "FAILED")
 target_link_libraries(ext_tls_tests cmocka -fprofile-arcs -ftest-coverage)
 set_target_properties(
   ext_tls_tests
@@ -196,7 +202,7 @@ set_target_properties(
                      -Wl,--wrap=X509_free -Wl,--wrap=SSL_get_error \
                      -Wl,--wrap=ERR_print_errors_fp -Wl,--wrap=SSL_read \
                      -Wl,--wrap=SSL_pending -Wl,--wrap=SSL_write \
-                     -Wl,--wrap=setsockopt \
+                     -Wl,--wrap=setsockopt -Wl,--wrap=fcntl \
                      -Wl,--wrap=SSL_CTX_ctrl \
                      -Wl,--wrap=SSL_get1_peer_certificate"
   )

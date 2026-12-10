@@ -78,6 +78,7 @@ typedef struct ftdi_chain_config
     uint32_t devices;
     uint32_t clock_divisor;
     unsigned char description[20];
+    unsigned char serial[20];
     ftdi_config_source source;
 } ftdi_chain_config;
 

@@ -171,10 +171,11 @@ static bool parse_ftdi_number(const char* s, int base, unsigned long max,
 #define FTDI_KEY_CHANNEL (1u << 2)
 #define FTDI_KEY_CHAIN (1u << 3)
 #define FTDI_KEY_DESC (1u << 4)
-#define FTDI_KEY_DIV (1u << 5)
+#define FTDI_KEY_SERIAL (1u << 5)
+#define FTDI_KEY_DIV (1u << 6)
 #define FTDI_KEYS_REQUIRED (FTDI_KEY_VID | FTDI_KEY_PID | FTDI_KEY_CHANNEL)
 
-// One entry: vid=V:pid=P:channel=C[:chain=N][:desc=S][:div=D], in any order.
+// One entry: vid=V:pid=P:channel=C[:chain=N][:desc=S][:serial=S][:div=D], in any order.
 // *chain_index holds the positional default on entry and the chosen chain on
 // return.
 static bool parse_ftdi_bus_entry(char* entry, ftdi_chain_config* chain,
@@ -240,6 +241,14 @@ static bool parse_ftdi_bus_entry(char* entry, ftdi_chain_config* chain,
             if (ok)
                 snprintf((char*)chain->description,
                          sizeof(chain->description), "%s", val);
+        }
+        else if (strcmp(field, "serial") == 0)
+        {
+            key = FTDI_KEY_SERIAL;
+            ok = strlen(val) < sizeof(chain->serial);
+            if (ok)
+                snprintf((char*)chain->serial,
+                         sizeof(chain->serial), "%s", val);
         }
         else if (strcmp(field, "div") == 0)
         {
@@ -709,7 +718,7 @@ bool process_command_line(int argc, char** argv, asd_args* args)
                 {
                     fprintf(stderr,
                             "Error: invalid FTDI bus override format. Use "
-                            "vid=V:pid=P:channel=C[:chain=N][:desc=S][:div=D],...\n");
+                            "vid=V:pid=P:channel=C[:chain=N][:desc=S][:serial=S][:div=D],...\n");
                     showUsage(argv);
                     return false;
                 }
@@ -922,7 +931,8 @@ void showUsage(char** argv)
         "                             channel. chain defaults to the one after\n"
         "                             the previous entry (0 for the first).\n"
         "                             desc is the USB description (max 19\n"
-        "                             chars). div is a clock divisor, not\n"
+        "                             chars). serial is the USB serial number.\n"
+        "                             div is a clock divisor, not\n"
         "                             hertz: TCK = 6 MHz / (1 + div), so div=4\n"
         "                             is 1.2 MHz and div=1 is 3 MHz. The\n"
         "                             default is 4; 0 is rejected.\n"

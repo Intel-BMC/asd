@@ -656,10 +656,11 @@ static int ftdi_count_matching(int VID, int PID)
     return count;
 }
 
-STATUS InitDevice(struct FTDI_DEVICE* ftdi_dev, int VID, int PID, int channel, const char* description, unsigned int clock_divisor)
+STATUS InitDevice(struct FTDI_DEVICE* ftdi_dev, int VID, int PID, int channel, const char* description, const char* serial, unsigned int clock_divisor)
 {
     STATUS status;
     const char* match_description;
+    const char* match_serial;
     int matches;
     status = ftdi_set_interface(ftdi_dev->ftdi_ctx, (enum ftdi_interface)channel);
     
@@ -674,8 +675,10 @@ STATUS InitDevice(struct FTDI_DEVICE* ftdi_dev, int VID, int PID, int channel, c
             "Enabling : %s", strftdiInterface(channel));
     match_description =
         (description != NULL && description[0] != '\0') ? description : NULL;
+    match_serial =
+        (serial != NULL && serial[0] != '\0') ? serial : NULL;
 
-    if (match_description == NULL)
+    if (match_description == NULL && match_serial == NULL)
     {
         matches = ftdi_count_matching(VID, PID);
         if (matches > 1)
@@ -695,7 +698,7 @@ STATUS InitDevice(struct FTDI_DEVICE* ftdi_dev, int VID, int PID, int channel, c
     }
 
     status = ftdi_usb_open_desc(ftdi_dev->ftdi_ctx, VID, PID,
-                               match_description, NULL);
+                               match_description, match_serial);
     if (status != ST_OK)
     {
         ASD_log(ASD_LogLevel_Error, stream, option,

@@ -72,7 +72,7 @@ void ReadWriteCmd(FTDI_Device* ftdi, const unsigned char *tdi, unsigned char *td
 void generate_tms(FTDI_Device* ftdi, unsigned char *pat, int length, int force);
 int ftdi_list_devices();
 int ftdi_sync(FTDI_Device* ftdi);
-STATUS InitDevice(FTDI_Device* ftdi, int VID, int PID, int channel, const char* description, unsigned int clock_divisor);
+STATUS InitDevice(FTDI_Device* ftdi, int VID, int PID, int channel, const char* description, const char* serial, unsigned int clock_divisor);
 int change_interface(FTDI_Device* ftdi, int channel);
 STATUS InitDeviceUART(FTDI_Device* ftdi, int VID, int PID, const char* description, unsigned int baudrate);
 void AddByteToOutputBuffer(FTDI_Device* ctx, unsigned long dwOutputByte, bool bClearOutputBuffer);

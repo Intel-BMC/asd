@@ -225,6 +225,7 @@ STATUS FTDI_initialize(FTDI_Handler* state, const ftdi_chain_config* chains,
 
         if (InitDevice(&state->chains[i].ftdi, cfg->vid, cfg->pid,
                        cfg->channel, (const char*)cfg->description,
+                       (const char*)cfg->serial,
                        cfg->clock_divisor) == ST_ERR)
         {
             ASD_log(ASD_LogLevel_Error, stream, option,
